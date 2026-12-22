@@ -1,6 +1,6 @@
 # Service Stop Functionality Improvement Plan
 
-**Status:** Cancelled (used alternative approach)
+**Status:** Cancelled (used alternative approach). Both approaches are now superseded by [Docker project hosting](./docker-project-hosting/README.md); see the [roadmap](../ROADMAP.md).
 **Priority:** High
 **Scope:** Backend process lifecycle, Tailnet-aware shutdown, lifecycle logs, dashboard stop feedback, SourceManager application shutdown
 **Related files:** `src/services/processManager.ts`, `src/services/tailscale.ts`, `src/index.ts`, `src/routes/repos.ts`, `src/types.ts`, `frontend/src/api/types.ts`, `frontend/src/components/*`, `tests/vitest/processManager.test.ts`, `tests/vitest/routes/repos.test.ts`, `frontend/src/__tests__/*`

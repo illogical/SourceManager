@@ -6,6 +6,36 @@ A secure HTTP API that manages Git operations and server process lifecycle for w
 
 ---
 
+## Purpose and Workflow
+
+Edit code on any computer, push it to GitHub, and see it live on the always-on
+Windows dev server (**tiny-tower**) without working on that machine directly:
+
+1. Push a change to a project's default branch.
+2. SourceManager updates that project, either on demand when an agent such as
+   **Hermes** (or a person) asks, or through a planned
+   [daily scheduled pull](docs/features/scheduled-updates.md).
+3. SourceManager does a safe fast-forward pull on tiny-tower, and the project
+   reloads.
+4. The project is reachable from any Tailnet device at its named HTTPS URL.
+   SourceManager itself is at `https://sourcemanager.<tailnet>.ts.net`.
+
+## Current Status and Roadmap
+
+Priorities, decisions, and branch status live in
+[docs/ROADMAP.md](docs/ROADMAP.md). In short:
+
+- SourceManager stays on **Bun**. The Node/Express experiment on the
+  `single-process` branch is abandoned.
+- The selected direction for hosting the managed apps is
+  [Docker project hosting](docs/features/docker-project-hosting/README.md).
+  The process-management features below remain current until that plan
+  ships.
+- Next up: dependency refresh, then getting `svc:sourcemanager` working on
+  tiny-tower, then Hermes integration.
+
+---
+
 ## Overview
 
 SourceManager lets you manage a set of allowlisted Git repos through a token-authenticated REST API. Repos contain one or more runnable **services**, each with its own port, health URL, and process lifecycle. For each service you can:

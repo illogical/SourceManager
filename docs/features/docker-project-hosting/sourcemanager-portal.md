@@ -79,7 +79,9 @@ docker inspect <validated-container-id> ...
 ```
 
 It may read state, health, image, creation/start time, and the role label. It
-must never call start, stop, restart, exec, compose up/down, remove, or build.
+must never call start, stop, exec, compose up/down, remove, or build. The only
+exceptions are guarded start, stop and restart of a project's labeled
+containers, defined in [Docker status and guarded container start, stop and restart](../docker-status-and-restart.md).
 Validate IDs returned by Docker before passing them to a second command. Bound
 command time and output size, cache briefly, and return `unavailable` when the
 CLI/engine is absent. HTTP and Git checks must continue in that case.
@@ -138,10 +140,14 @@ Replace each service card and lifecycle controls with one project card showing:
 - separate Local and Tailnet reachability badges with last-check time
 - workspace branch, short SHA, dirty indicator, and commit subject
 - `Rebuild required` warning when applicable
+- a **Start** control (when stopped), or confirmed **Stop** and **Restart**
+  controls (when running), for the project's containers (see
+  [docker-status-and-restart.md](../docker-status-and-restart.md))
 - explanatory `Docker unavailable` state without hiding endpoint health
 
-Remove Start, Stop, Restart, Update Service, PID, uptime, package script, and
-Tailnet On/Off controls. Keep manual refresh and the existing ten-second status
+Remove the process-based Start, Stop, Restart, Update Service, PID, uptime,
+package script, and Tailnet On/Off controls. The container Start, Stop and
+Restart controls above replace the process controls. Keep manual refresh and the existing ten-second status
 poll, avoiding overlapping polls.
 
 ## Process-management retirement

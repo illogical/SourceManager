@@ -1,6 +1,6 @@
 # Preserve Managed Services and Reconcile on Startup
 
-**Status:** Alternative planning proposal
+**Status:** Superseded by [Docker project hosting](./docker-project-hosting/README.md) (2026-12-22). Partial work on the `process-handling` branch is not planned for merge; see the [roadmap](../ROADMAP.md).
 **Priority:** High
 **Scope:** Detached process ownership, durable process output, startup reconciliation, automatic one-time recovery, persistent Tailnet advertisement
 **Alternative to:** [Service Stop Functionality Improvement Plan](./service-stop-functionality.md)

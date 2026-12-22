@@ -162,6 +162,31 @@
           "tailscaleServiceTarget": "http://127.0.0.1:5177"
         }
       ]
+    },
+    {
+      "id": "vaultview",
+      "displayName": "VaultView",
+      "repoPath": "VaultView",
+      "defaultBranch": "main",
+      "services": [
+        {
+          "id": "vaultview",
+          "displayName": "VaultView API and UI",
+          "packageManager": "npm",
+          "scriptName": "start",
+          "port": 17108,
+          "healthUrl": "http://localhost:17108/api/health",
+          "healthMode": "ping",
+          "tags": ["api", "backend", "frontend", "docker"],
+          "allowedIps": [],
+          "tailnetExposureMode": "tailscale-service",
+          "tailscaleServiceName": "vault",
+          "tailscaleServiceEnabled": true,
+          "tailscaleServiceProtocol": "https",
+          "tailscaleServicePort": 443,
+          "tailscaleServiceTarget": "http://127.0.0.1:17108"
+        }
+      ]
     }
   ]
 }

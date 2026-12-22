@@ -1,6 +1,6 @@
 # Docker Project Hosting and SourceManager Portal
 
-**Status:** Planned
+**Status:** Selected direction (2026-12-22), not started. It comes after Roadmap Priorities 1–4; see [ROADMAP.md](../../ROADMAP.md).
 
 **Primary platform:** Windows 11 with Docker Desktop and native SourceManager
 
@@ -151,7 +151,8 @@ For each project, verify:
 7. No OAuth secret appears in Git, `docker inspect`, application environment,
    or logs.
 8. SourceManager shows Docker, local, Tailnet, and workspace Git signals and
-   has no application lifecycle buttons.
+   has no npm/Bun lifecycle buttons. The only container controls are the
+   guarded start, stop and restart in [docker-status-and-restart.md](../docker-status-and-restart.md).
 
 Remove a project's firewall rule with
 `Remove-NetFirewallRule -DisplayName "<exact display name>"` when retiring its

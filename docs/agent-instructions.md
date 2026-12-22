@@ -22,6 +22,39 @@ throughout this session.
 
 ---
 
+## Hermes quick start
+
+Hermes is SourceManager's first agent client. Its job is to make a pushed
+change go live on tiny-tower.
+
+| Setting | Value |
+|---------|-------|
+| Base URL | `https://sourcemanager.<tailnet>.ts.net` (named Tailscale Service, HTTPS 443) |
+| Auth header | `X-DevServer-Token: <API_TOKEN>` on every `/v1/*` call |
+| Network requirement | Hermes's device needs a tailnet grant to `svc:sourcemanager:443` |
+
+Typical flow after a push:
+
+1. `GET /health` to confirm SourceManager is up.
+2. `GET /v1/repos` to find the `repoId` and `serviceId`.
+3. Make a dry run first:
+   `POST /v1/repos/:repoId/services/:serviceId/update` with body
+   `{"dryRun": true}`. A dirty worktree or a branch problem shows up here.
+4. Run the real update with body `{}`, or `{"background": true}` and then poll
+   `GET /v1/repos/:repoId/services/:serviceId/logs?n=5`.
+5. Confirm `healthStatus: "pass"` in the run report, and the service's
+   lifecycle state in `GET /v1/repos/:repoId`.
+
+Rules for Hermes:
+
+- Never force or discard changes. If the worktree is dirty, report it and stop.
+- When updating SourceManager itself, use `restartMode: "never"`; its watch
+  mode restarts it.
+- A planned repo-scoped `POST /v1/repos/:repoId/update` will replace the
+  per-service route. See [ROADMAP Priority 3](ROADMAP.md#priority-3-hermes-integration).
+
+---
+
 ## Phase 1 — Smoke test
 
 Run these steps in order. Report the full response body and HTTP status for each before
