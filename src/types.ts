@@ -1,9 +1,16 @@
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+/** What a valid token may do: everything, or only read status and pull updates. */
+export type TokenScope = "full" | "agent"
+
 // ── Server config ─────────────────────────────────────────────────────────────
 
 export interface ServerConfig {
   port: number
   frontendPort?: number
   token: string
+  /** Optional limited token for agents such as Hermes. */
+  agentToken?: string
   allowedIps: string[]
 }
 
@@ -138,6 +145,8 @@ export interface RunReport {
   runId: string
   serviceId: string
   repoId: string
+  /** Scope of the token that triggered the run. Absent in older log entries. */
+  scope?: TokenScope
   startedAt: string
   durationMs: number
   branch: string
@@ -148,6 +157,18 @@ export interface RunReport {
   restartRun: RestartRunResult
   healthStatus: "pass" | "fail" | "skipped"
   steps: StepResult[]
+}
+
+/** Per-service outcome of a repo-scoped update. */
+export type ServiceUpdateResult = Pick<
+  RunReport,
+  "serviceId" | "installRun" | "restartRun" | "healthStatus" | "steps"
+>
+
+/** One pull, then install/restart/health for each service in the repo. */
+export interface RepoRunReport
+  extends Omit<RunReport, "serviceId" | "installRun" | "restartRun"> {
+  services: ServiceUpdateResult[]
 }
 
 export interface LifecycleRunReport {
@@ -177,7 +198,8 @@ export interface UpdateRequest {
 
 export interface UpdateAccepted {
   runId: string
-  serviceId: string
+  /** Absent for a repo-scoped update. */
+  serviceId?: string
   repoId: string
   startedAt: string
   branch: string

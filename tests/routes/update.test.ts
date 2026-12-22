@@ -1,5 +1,5 @@
 import { describe, it, expect, mock, beforeEach } from "bun:test"
-import type { RepoConfig, ServiceConfig } from "../../src/types"
+import type { RepoConfig, RepoRunReport, RunReport, ServiceConfig } from "../../src/types"
 
 // ── Module mocks (must be top-level so bun:test can hoist them) ──────────────
 
@@ -25,6 +25,10 @@ const testService: ServiceConfig = {
 
 // Mock config
 mock.module("../../src/config", () => ({
+  requireRepo: mock((id: string) => {
+    if (id === testRepo.id) return testRepo
+    throw new Error(`Repo not found: "${id}"`)
+  }),
   requireService: mock((id: string) => {
     if (id === testService.id) return { repo: testRepo, service: testService }
     throw new Error(`Service not found: "${id}"`)
@@ -427,5 +431,105 @@ describe("POST /v1/repos/:repoId/services/:serviceId/update — response shape",
     const app = await buildApp()
     await app.handle(makeRequest(testRepo.id, testService.id, {}))
     expect(mockLogRun).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("POST /v1/repos/:repoId/update", () => {
+  const apiService: ServiceConfig = { ...testService, id: "test-app-api", port: 3001 }
+
+  beforeEach(() => {
+    testRepo.services = [testService, apiService]
+  })
+
+  async function updateRepo(body: object, repoId = testRepo.id) {
+    const app = await buildApp()
+    return app.handle(new Request(`http://localhost/v1/repos/${repoId}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-DevServer-Token": TEST_TOKEN },
+      body: JSON.stringify(body),
+    }))
+  }
+
+  const loggedReports = () =>
+    (mockLogRun.mock.calls as unknown as Array<[RunReport]>).map(([report]) => report)
+
+  it("pulls once, checks every service, and logs each under one runId", async () => {
+    const res = await updateRepo({})
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as RepoRunReport
+
+    expect(mockGitPull).toHaveBeenCalledTimes(1)
+    expect(mockCheckHealth).toHaveBeenCalledTimes(2)
+    expect(body).toMatchObject({ repoId: testRepo.id, branch: "main", updated: true, healthStatus: "pass" })
+    expect(body.steps.map((s) => s.step)).toEqual(["precheck", "fetch", "checkout", "pull", "depCheck"])
+    expect(body.services.map((s) => s.serviceId)).toEqual([testService.id, apiService.id])
+    expect(loggedReports().map((r) => [r.runId, r.serviceId])).toEqual([
+      [body.runId, testService.id],
+      [body.runId, apiService.id],
+    ])
+  })
+
+  it("installs once per distinct install command", async () => {
+    await updateRepo({ installMode: "always" })
+    expect(mockRunInstall).toHaveBeenCalledTimes(1)
+
+    mockRunInstall.mockClear()
+    testRepo.services = [testService, { ...apiService, installCommand: "bun install --cwd api" }]
+    await updateRepo({ installMode: "always" })
+    expect(mockRunInstall).toHaveBeenCalledTimes(2)
+  })
+
+  it("rejects a dirty worktree without touching anything", async () => {
+    mockGitStatus.mockImplementation(() => Promise.resolve({ clean: false, output: " M file.ts" }))
+    const body = (await (await updateRepo({ background: true })).json()) as RepoRunReport
+
+    expect(body.updated).toBe(false)
+    expect(body.reason).toMatch(/uncommitted/)
+    expect(body.healthStatus).toBe("skipped")
+    for (const fn of [mockGitFetch, mockGitCheckout, mockGitPull, mockRunInstall, mockRestart, mockCheckHealth]) {
+      expect(fn).not.toHaveBeenCalled()
+    }
+  })
+
+  it("stops before the services when the fast-forward pull fails", async () => {
+    mockGitPull.mockImplementation(() =>
+      Promise.resolve({ step: "pull", status: "failure", message: "Not possible to fast-forward", durationMs: 5 })
+    )
+    const body = (await (await updateRepo({ installMode: "always" })).json()) as RepoRunReport
+    expect(body).toMatchObject({ updated: false, reason: "Pull failed", healthStatus: "skipped" })
+    expect(mockRunInstall).not.toHaveBeenCalled()
+    expect(mockRestart).not.toHaveBeenCalled()
+  })
+
+  it("changes nothing on a dry run", async () => {
+    const body = (await (await updateRepo({ dryRun: true })).json()) as RepoRunReport
+    expect(body).toMatchObject({ dryRun: true, updated: false, healthStatus: "skipped" })
+    expect(mockGitFetch).not.toHaveBeenCalled()
+    expect(mockCheckHealth).not.toHaveBeenCalled()
+  })
+
+  it("reports fail when any service is unhealthy", async () => {
+    mockCheckHealth.mockImplementationOnce(() =>
+      Promise.resolve({ status: "fail", durationMs: 5 } as never)
+    )
+    const body = (await (await updateRepo({ restartMode: "never" })).json()) as RepoRunReport
+    expect(body.healthStatus).toBe("fail")
+    expect(body.services.map((s) => s.healthStatus)).toEqual(["fail", "pass"])
+  })
+
+  it("accepts a background run and logs the result per service", async () => {
+    const res = await updateRepo({ background: true })
+    expect(res.status).toBe(202)
+    const { runId } = (await res.json()) as { runId: string }
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const reports = loggedReports()
+    expect(reports).toHaveLength(4) // in-progress and final entry for each service
+    expect(reports.every((r) => r.runId === runId)).toBe(true)
+    expect(reports.slice(2).every((r) => r.updated && r.healthStatus === "pass")).toBe(true)
+  })
+
+  it("returns 404 for an unknown repo", async () => {
+    expect((await updateRepo({}, "missing")).status).toBe(404)
   })
 })

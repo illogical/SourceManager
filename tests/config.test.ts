@@ -283,6 +283,27 @@ describe("environment configuration and repo resolution", () => {
     })
   })
 
+  it("reads an optional agent token", () => {
+    const env = {
+      SOURCEMANAGER_PORT: "17106",
+      SOURCEMANAGER_TOKEN: "token",
+      SOURCEMANAGER_WORKSPACE_PATH: "/workspace",
+    }
+    const agentToken = (value?: string) =>
+      loadEnvironmentConfig({ ...env, SOURCEMANAGER_AGENT_TOKEN: value }).agentToken
+
+    expect(agentToken(" agent ")).toBe("agent")
+    expect(agentToken()).toBeUndefined()
+    expect(agentToken("  ")).toBeUndefined()
+    expect(() => agentToken("token")).toThrow(ConfigError)
+  })
+
+  it("rejects an invalid server.allowedIps entry", () => {
+    const config = validConfig()
+    config.server.allowedIps = ["10.0.0.0/8", "office"]
+    expect(() => validateConfig(config)).toThrow(ConfigError)
+  })
+
   it("rejects missing and malformed deployment values", () => {
     expect(() => loadEnvironmentConfig({})).toThrow(ConfigError)
     expect(() => loadEnvironmentConfig({

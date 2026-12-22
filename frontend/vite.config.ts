@@ -35,6 +35,8 @@ export default defineConfig(({ command, mode }) => {
   const backendUrl = command === "serve"
     ? `http://localhost:${readBackendPort(env)}`
     : "http://localhost"
+  // xfwd passes the browser's address on, so server.allowedIps checks the real client.
+  const backend = { target: backendUrl, xfwd: true }
 
   return {
     root: "frontend",
@@ -47,9 +49,9 @@ export default defineConfig(({ command, mode }) => {
       port: frontendPort,
       strictPort: true,
       proxy: {
-        "/v1": backendUrl,
-        "/health": backendUrl,
-        "/swagger": backendUrl,
+        "/v1": backend,
+        "/health": backend,
+        "/swagger": backend,
       },
       allowedHosts: [
         'localhost',

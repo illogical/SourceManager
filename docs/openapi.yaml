@@ -2,12 +2,20 @@ openapi: 3.1.0
 
 info:
   title: SourceManager API
-  version: 1.2.0
+  version: 1.3.0
   description: |
     Secure HTTP API for triggering Git operations and managing server process lifecycle
     on a Windows dev machine. Designed to be called by AI agents on remote machines.
 
-    All `/v1/*` endpoints require the `X-DevServer-Token` header.
+    All `/v1/*` endpoints require the `X-DevServer-Token` header. Two tokens are accepted:
+
+    - **Full** (`SOURCEMANAGER_TOKEN`): every endpoint.
+    - **Agent** (`SOURCEMANAGER_AGENT_TOKEN`, optional): only operations marked
+      `x-agent-allowed: true`. Everything else returns `403`.
+
+    When `server.allowedIps` is not empty, clients outside it get `403` on every
+    `/v1/*` endpoint, whichever token they send.
+
     Unauthenticated endpoints: `GET /health`, `GET /swagger`, `GET /swagger/json`.
 
 servers:
@@ -38,6 +46,7 @@ components:
       type: apiKey
       in: header
       name: X-DevServer-Token
+      description: Full-access or agent token.
 
   schemas:
 
@@ -88,6 +97,98 @@ components:
           type: integer
           minimum: 0
 
+    TokenScope:
+      type: string
+      enum: [full, agent]
+      description: Scope of the token that triggered the run. Absent in older log entries.
+      example: agent
+
+    UpdateRequest:
+      type: object
+      properties:
+        branch:
+          type: string
+          description: Branch to checkout and pull. Defaults to repo's `defaultBranch`.
+          example: feature/xyz
+        installMode:
+          type: string
+          enum: [auto, always, never]
+          default: auto
+        restartMode:
+          type: string
+          enum: [auto, always, never]
+          default: auto
+          description: '`always` returns `403` for the agent token.'
+        dryRun:
+          type: boolean
+          default: false
+        background:
+          type: boolean
+          default: false
+          description: Respond `202` after the precheck and finish in the background.
+
+    ServiceUpdateResult:
+      type: object
+      required: [serviceId, installRun, restartRun, healthStatus, steps]
+      properties:
+        serviceId:
+          type: string
+          example: my-app-web
+        installRun:
+          $ref: '#/components/schemas/InstallRunResult'
+        restartRun:
+          $ref: '#/components/schemas/RestartRunResult'
+        healthStatus:
+          type: string
+          enum: [pass, fail, skipped]
+        steps:
+          type: array
+          description: Install, restart and health steps for this service.
+          items:
+            $ref: '#/components/schemas/StepResult'
+
+    RepoRunReport:
+      type: object
+      required: [runId, repoId, startedAt, durationMs, branch, dryRun, updated, reason, healthStatus, steps, services]
+      properties:
+        runId:
+          type: string
+          format: uuid
+        repoId:
+          type: string
+          example: my-app
+        scope:
+          $ref: '#/components/schemas/TokenScope'
+        startedAt:
+          type: string
+          format: date-time
+        durationMs:
+          type: integer
+          minimum: 0
+        branch:
+          type: string
+          example: main
+        dryRun:
+          type: boolean
+        updated:
+          type: boolean
+          description: True when new commits were pulled.
+        reason:
+          type: string
+        healthStatus:
+          type: string
+          enum: [pass, fail, skipped]
+          description: '`fail` if any service failed; `pass` only if all passed.'
+        steps:
+          type: array
+          description: Git steps shared by every service.
+          items:
+            $ref: '#/components/schemas/StepResult'
+        services:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceUpdateResult'
+
     RunReport:
       type: object
       required:
@@ -115,6 +216,8 @@ components:
         repoId:
           type: string
           example: my-app
+        scope:
+          $ref: '#/components/schemas/TokenScope'
         startedAt:
           type: string
           format: date-time
@@ -362,13 +465,14 @@ components:
 
     UpdateAccepted:
       type: object
-      required: [runId, serviceId, repoId, startedAt, branch, status, message]
+      required: [runId, repoId, startedAt, branch, status, message]
       properties:
         runId:
           type: string
           format: uuid
         serviceId:
           type: string
+          description: Absent for a repo-scoped update.
           example: my-app-web
         repoId:
           type: string
@@ -438,6 +542,15 @@ components:
           example:
             error: Unauthorized
 
+    Forbidden:
+      description: The agent token is not allowed to do this, or the client IP is not in `server.allowedIps`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: 'Forbidden: the agent token cannot call this route'
+
     NotFound:
       description: Repo or service ID not found in config.
       content:
@@ -464,14 +577,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, version, uptimeMs]
+                required: [status, version, buildTag, uptimeMs]
                 properties:
                   status:
                     type: string
                     example: ok
                   version:
                     type: string
-                    example: 1.1.0
+                    example: 1.0.0
+                  buildTag:
+                    type: string
+                    description: Short Git commit loaded at startup, or `unknown`.
+                    example: ffd54f6
                   uptimeMs:
                     type: integer
                     example: 86400000
@@ -507,6 +624,7 @@ paths:
   /v1/repos:
     get:
       operationId: listRepos
+      x-agent-allowed: true
       summary: List all repos with services
       description: Returns all configured repos with nested services and their current lifecycle state.
       tags: [Repos]
@@ -525,10 +643,13 @@ paths:
                       $ref: '#/components/schemas/RepoSummary'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /v1/repos/{repoId}:
     get:
       operationId: getRepo
+      x-agent-allowed: true
       summary: Get single repo detail
       tags: [Repos]
       parameters:
@@ -547,12 +668,59 @@ paths:
                 $ref: '#/components/schemas/RepoSummary'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/repos/{repoId}/update:
+    post:
+      operationId: updateRepo
+      x-agent-allowed: true
+      summary: Pull a repo once and refresh all its services
+      description: |
+        Runs precheck → fetch → checkout → fast-forward-only pull → depCheck once, then
+        install → restart → health for each service in turn. Services with the same install
+        command share one install. A dirty worktree or failed git step stops the run before
+        any service is touched; the response is still `200`, with the cause in `reason`.
+        Each service gets a run log entry with the same `runId`.
+      tags: [Update]
+      parameters:
+        - name: repoId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRequest'
+      responses:
+        '200':
+          description: Run report with shared git steps and per-service results.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepoRunReport'
+        '202':
+          description: Background run accepted. Poll the service logs for the result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateAccepted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
   /v1/repos/{repoId}/services/{serviceId}:
     get:
       operationId: getService
+      x-agent-allowed: true
       summary: Get single service detail
       tags: [Repos]
       parameters:
@@ -575,12 +743,15 @@ paths:
                 $ref: '#/components/schemas/ServiceSummary'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
   /v1/repos/{repoId}/services/{serviceId}/logs:
     get:
       operationId: getServiceLogs
+      x-agent-allowed: true
       summary: Get recent run logs for a service
       tags: [Repos]
       parameters:
@@ -627,6 +798,8 @@ paths:
                       $ref: '#/components/schemas/RunReport'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -656,6 +829,8 @@ paths:
                 $ref: '#/components/schemas/StartStopResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -685,6 +860,8 @@ paths:
                 $ref: '#/components/schemas/StartStopResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -714,12 +891,15 @@ paths:
                 $ref: '#/components/schemas/StartStopResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
   /v1/repos/{repoId}/services/{serviceId}/update:
     post:
       operationId: updateService
+      x-agent-allowed: true
       summary: Trigger git update workflow for a service
       description: |
         Runs the full safe update state machine against the service's repo.
@@ -738,27 +918,11 @@ paths:
           schema:
             type: string
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                branch:
-                  type: string
-                  description: Branch to checkout and pull. Defaults to repo's `defaultBranch`.
-                  example: feature/xyz
-                installMode:
-                  type: string
-                  enum: [auto, always, never]
-                  default: auto
-                restartMode:
-                  type: string
-                  enum: [auto, always, never]
-                  default: auto
-                dryRun:
-                  type: boolean
-                  default: false
+              $ref: '#/components/schemas/UpdateRequest'
       responses:
         '200':
           description: Run report with per-step results.
@@ -766,8 +930,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RunReport'
+        '202':
+          description: Background run accepted. Poll the service logs for the result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateAccepted'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -785,6 +957,8 @@ paths:
                 $ref: '#/components/schemas/TailscaleStatusResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /v1/tailscale/services/{serviceId}/service/enable:
     post:
@@ -802,6 +976,8 @@ paths:
           description: Desired enabled state persisted and endpoint advertised.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
@@ -827,6 +1003,8 @@ paths:
           description: Desired disabled state persisted and endpoint removed after drain.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '409':

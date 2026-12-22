@@ -1,5 +1,6 @@
 import Elysia, { t } from "elysia"
-import { requireService } from "../config"
+import { requireRepo, requireService } from "../config"
+import { validateToken } from "../middleware/auth"
 import {
   gitCheckout,
   gitFetch,
@@ -20,12 +21,15 @@ import type {
   InstallMode,
   InstallRunResult,
   RepoConfig,
+  RepoRunReport,
   RestartMode,
   RestartRunResult,
   RunReport,
   ServiceConfig,
   StepResult,
+  TokenScope,
   UpdateAccepted,
+  UpdateRequest,
 } from "../types"
 
 function makeId(): string {
@@ -49,93 +53,131 @@ async function restartWithTailnet(repo: RepoConfig, service: ServiceConfig) {
   return result
 }
 
-// ── Steps 2–8 extracted so the handler stays readable ────────────────────────
+// ── Workflow ──────────────────────────────────────────────────────────────────
 
-async function runBackgroundSteps(opts: {
+interface UpdateRun {
   repo: RepoConfig
-  service: ServiceConfig
   runId: string
   startedAt: string
   runStart: number
+  scope: TokenScope | undefined
   branch: string
   installMode: InstallMode
   restartMode: RestartMode
   dryRun: boolean
+}
+
+interface GitOutcome {
   steps: StepResult[]
-}): Promise<void> {
-  const { repo, service, runId, startedAt, runStart, branch, installMode, restartMode, dryRun } = opts
-  const steps = [...opts.steps]
+  updated: boolean
+  reason: string
+  needsInstall: boolean
+  /** Set when the run must stop before touching any service. */
+  abortedBy?: string
+}
 
-  let installRun: InstallRunResult = { status: "skipped", reason: "not reached" }
-  let restartRun: RestartRunResult = { status: "skipped", reason: "not reached" }
-  let healthStatus: RunReport["healthStatus"] = "skipped"
-  let updated = false
-  let reason = ""
+type ServiceOutcome = Pick<RunReport, "installRun" | "restartRun" | "healthStatus" | "steps">
 
-  // ── Step 2: Fetch ──────────────────────────────────────────────────────────
-  if (!dryRun) {
-    const fetchStep = await gitFetch(repo.repoPath)
-    steps.push(fetchStep)
-    if (fetchStep.status === "failure") {
-      reason = "Fetch failed"
-      await logRun(buildReport({ runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun, durationMs: Date.now() - runStart, steps, updated: false, reason, installRun: { status: "skipped", reason: "fetch failed" }, restartRun: { status: "skipped", reason: "fetch failed" }, healthStatus: "skipped" }))
-      return
-    }
-  } else {
-    steps.push(skipped("fetch", "dry run"))
+function startRun(repo: RepoConfig, body: UpdateRequest, scope: TokenScope | null): UpdateRun {
+  return {
+    repo,
+    runId: makeId(),
+    startedAt: new Date().toISOString(),
+    runStart: Date.now(),
+    scope: scope ?? undefined,
+    branch: body.branch ?? repo.defaultBranch,
+    installMode: body.installMode ?? "auto",
+    restartMode: body.restartMode ?? "auto",
+    dryRun: body.dryRun ?? false,
+  }
+}
+
+/** Step 1. Refuses a dirty worktree so local changes are never overwritten. */
+async function runPrecheck({ repo }: UpdateRun): Promise<GitOutcome> {
+  const start = Date.now()
+  const { clean, output } = await gitStatus(repo.repoPath)
+  return {
+    steps: [{
+      step: "precheck",
+      status: clean ? "success" : "failure",
+      message: clean ? "Working tree is clean" : `Working tree is dirty:\n${output}`,
+      durationMs: Date.now() - start,
+    }],
+    updated: false,
+    reason: clean ? "" : "Aborted: working tree has uncommitted changes",
+    needsInstall: false,
+    abortedBy: clean ? undefined : "precheck failed",
+  }
+}
+
+/** Steps 2–5: fetch, checkout, fast-forward pull, dependency check. */
+async function runGitSteps(run: UpdateRun, precheck: GitOutcome): Promise<GitOutcome> {
+  const { repo, branch, dryRun } = run
+  const steps = [...precheck.steps]
+
+  if (dryRun) {
+    for (const step of ["fetch", "checkout", "pull", "depCheck"]) steps.push(skipped(step, "dry run"))
+    return { steps, updated: false, reason: "Dry run — no mutations applied", needsInstall: false }
   }
 
-  // ── Step 3: Checkout ───────────────────────────────────────────────────────
-  if (!dryRun) {
-    const checkoutStep = await gitCheckout(repo.repoPath, branch)
-    steps.push(checkoutStep)
-    if (checkoutStep.status === "failure") {
-      reason = `Checkout of branch "${branch}" failed`
-      await logRun(buildReport({ runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun, durationMs: Date.now() - runStart, steps, updated: false, reason, installRun: { status: "skipped", reason: "checkout failed" }, restartRun: { status: "skipped", reason: "checkout failed" }, healthStatus: "skipped" }))
-      return
-    }
-  } else {
-    steps.push(skipped("checkout", "dry run"))
+  const abort = (reason: string, abortedBy: string): GitOutcome =>
+    ({ steps, updated: false, reason, needsInstall: false, abortedBy })
+
+  const fetchStep = await gitFetch(repo.repoPath)
+  steps.push(fetchStep)
+  if (fetchStep.status === "failure") return abort("Fetch failed", "fetch failed")
+
+  const checkoutStep = await gitCheckout(repo.repoPath, branch)
+  steps.push(checkoutStep)
+  if (checkoutStep.status === "failure") {
+    return abort(`Checkout of branch "${branch}" failed`, "checkout failed")
   }
 
-  // ── Step 4: Pull ───────────────────────────────────────────────────────────
-  if (!dryRun) {
-    const pullStep = await gitPull(repo.repoPath, branch)
-    steps.push(pullStep)
-    if (pullStep.status === "failure") {
-      reason = "Pull failed"
-      await logRun(buildReport({ runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun, durationMs: Date.now() - runStart, steps, updated: false, reason, installRun: { status: "skipped", reason: "pull failed" }, restartRun: { status: "skipped", reason: "pull failed" }, healthStatus: "skipped" }))
-      return
-    }
-    updated = !pullStep.message.includes("Already up to date")
-    reason = pullStep.message
-  } else {
-    steps.push(skipped("pull", "dry run"))
-    reason = "Dry run — no mutations applied"
-  }
+  const pullStep = await gitPull(repo.repoPath, branch)
+  steps.push(pullStep)
+  if (pullStep.status === "failure") return abort("Pull failed", "pull failed")
 
-  // ── Step 5: Dependency check ───────────────────────────────────────────────
-  let needsInstall = false
-  if (!dryRun) {
-    const depStart = Date.now()
-    needsInstall = await detectDependencyChanges(repo.repoPath)
-    steps.push({
-      step: "depCheck",
-      status: "success",
-      message: needsInstall ? "Dependency files changed" : "No dependency changes detected",
-      durationMs: Date.now() - depStart,
-    })
-  } else {
-    steps.push(skipped("depCheck", "dry run"))
+  const depStart = Date.now()
+  const needsInstall = await detectDependencyChanges(repo.repoPath)
+  steps.push({
+    step: "depCheck",
+    status: "success",
+    message: needsInstall ? "Dependency files changed" : "No dependency changes detected",
+    durationMs: Date.now() - depStart,
+  })
+
+  return {
+    steps,
+    updated: !pullStep.message.includes("Already up to date"),
+    reason: pullStep.message,
+    needsInstall,
   }
+}
+
+/**
+ * Steps 6–8 for one service: install, restart, health check. `installs` is
+ * shared across a run so services with the same install command install once.
+ */
+async function runServiceSteps(
+  run: UpdateRun,
+  service: ServiceConfig,
+  needsInstall: boolean,
+  installs: Map<string, StepResult>,
+): Promise<ServiceOutcome> {
+  const { repo, installMode, restartMode, dryRun } = run
+  const steps: StepResult[] = []
+  let installRun: InstallRunResult
+  let restartRun: RestartRunResult
 
   // ── Step 6: Install ────────────────────────────────────────────────────────
   if (dryRun || installMode === "never") {
-    const skipReason = dryRun ? "dry run" : "installMode=never"
-    steps.push(skipped("install", skipReason))
-    installRun = { status: "skipped", reason: skipReason }
+    const reason = dryRun ? "dry run" : "installMode=never"
+    steps.push(skipped("install", reason))
+    installRun = { status: "skipped", reason }
   } else if (installMode === "always" || needsInstall) {
-    const installStep = await runInstall(repo.repoPath, service)
+    const key = JSON.stringify([service.packageManager, service.installCommand || null])
+    const installStep = installs.get(key) ?? await runInstall(repo.repoPath, service)
+    installs.set(key, installStep)
     steps.push(installStep)
     installRun = {
       status: installStep.status,
@@ -148,343 +190,234 @@ async function runBackgroundSteps(opts: {
   }
 
   // ── Step 7: Restart ────────────────────────────────────────────────────────
-  let healthCheckNeeded = !dryRun
-
   if (dryRun || restartMode === "never") {
-    const skipReason = dryRun ? "dry run" : "restartMode=never"
-    steps.push(skipped("restart", skipReason))
-    restartRun = { status: "skipped", reason: skipReason }
+    const reason = dryRun ? "dry run" : "restartMode=never"
+    steps.push(skipped("restart", reason))
+    restartRun = { status: "skipped", reason }
   } else if (restartMode === "always") {
-    const restartStart = Date.now()
+    const start = Date.now()
     const result = await restartWithTailnet(repo, service)
-    const durationMs = Date.now() - restartStart
-    steps.push({
-      step: "restart",
-      status: result.success ? "success" : "failure",
-      message: result.message,
-      durationMs,
-    })
-    restartRun = { status: result.success ? "success" : "failure", reason: result.message, durationMs }
+    const status = result.success ? "success" : "failure"
+    const durationMs = Date.now() - start
+    steps.push({ step: "restart", status, message: result.message, durationMs })
+    restartRun = { status, reason: result.message, durationMs }
   } else {
     steps.push(skipped("restart", "restartMode=auto — will check health first"))
     restartRun = { status: "skipped", reason: "restartMode=auto — deferring to health check result" }
   }
 
   // ── Step 8: Health check ───────────────────────────────────────────────────
-  if (!healthCheckNeeded) {
+  if (dryRun) {
     steps.push(skipped("health", "dry run"))
-    healthStatus = "skipped"
-  } else {
-    const healthResult = await checkHealth(service)
-    healthStatus = healthResult.status
-    steps.push({
-      step: "health",
-      status: healthResult.status === "pass" ? "success" : "failure",
-      message: healthResult.detail ?? (healthResult.status === "pass" ? "Health check passed" : "Health check failed"),
-      durationMs: healthResult.durationMs,
-    })
-
-    if (restartMode === "auto" && healthResult.status === "fail") {
-      const restartStart = Date.now()
-      const result = await restartWithTailnet(repo, service)
-      const durationMs = Date.now() - restartStart
-      steps.push({
-        step: "restart",
-        status: result.success ? "success" : "failure",
-        message: `Auto-restart triggered (health failed): ${result.message}`,
-        durationMs,
-      })
-      restartRun = { status: result.success ? "success" : "failure", reason: `Health failure triggered restart: ${result.message}`, durationMs }
-
-      const retryHealth = await checkHealth(service)
-      healthStatus = retryHealth.status
-      steps.push({
-        step: "health-retry",
-        status: retryHealth.status === "pass" ? "success" : "failure",
-        message: retryHealth.detail ?? (retryHealth.status === "pass" ? "Health check passed after restart" : "Health check still failing after restart"),
-        durationMs: retryHealth.durationMs,
-      })
-    }
+    return { steps, installRun, restartRun, healthStatus: "skipped" }
   }
 
-  await logRun(buildReport({
-    runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun,
-    durationMs: Date.now() - runStart,
-    steps, updated, reason, installRun, restartRun, healthStatus,
-  }))
+  const health = await checkHealth(service)
+  steps.push({
+    step: "health",
+    status: health.status === "pass" ? "success" : "failure",
+    message: health.detail ?? (health.status === "pass" ? "Health check passed" : "Health check failed"),
+    durationMs: health.durationMs,
+  })
+  if (restartMode !== "auto" || health.status === "pass") {
+    return { steps, installRun, restartRun, healthStatus: health.status }
+  }
+
+  const start = Date.now()
+  const result = await restartWithTailnet(repo, service)
+  const status = result.success ? "success" : "failure"
+  const durationMs = Date.now() - start
+  steps.push({
+    step: "restart",
+    status,
+    message: `Auto-restart triggered (health failed): ${result.message}`,
+    durationMs,
+  })
+  restartRun = { status, reason: `Health failure triggered restart: ${result.message}`, durationMs }
+
+  const retry = await checkHealth(service)
+  steps.push({
+    step: "health-retry",
+    status: retry.status === "pass" ? "success" : "failure",
+    message: retry.detail ?? (retry.status === "pass" ? "Health check passed after restart" : "Health check still failing after restart"),
+    durationMs: retry.durationMs,
+  })
+  return { steps, installRun, restartRun, healthStatus: retry.status }
 }
 
-// ── Route ─────────────────────────────────────────────────────────────────────
-
-export const updateRoute = new Elysia({ prefix: "/repos/:repoId/services/:serviceId" }).post(
-  "/update",
-  async ({ params, body, set }) => {
-    const { repo, service } = requireService(params.serviceId)
-    const branch = body.branch ?? repo.defaultBranch
-    const installMode: InstallMode = body.installMode ?? "auto"
-    const restartMode: RestartMode = body.restartMode ?? "auto"
-    const dryRun = body.dryRun ?? false
-    const background = body.background ?? false
-
-    const runId = makeId()
-    const startedAt = new Date().toISOString()
-    const runStart = Date.now()
-    const steps: StepResult[] = []
-
-    let installRun: InstallRunResult = { status: "skipped", reason: "not reached" }
-    let restartRun: RestartRunResult = { status: "skipped", reason: "not reached" }
-    let healthStatus: RunReport["healthStatus"] = "skipped"
-
-    // ── Step 1: Precheck (always synchronous) ────────────────────────────────
-    const precheckStart = Date.now()
-    const statusCheck = await gitStatus(repo.repoPath)
-    const precheckStep: StepResult = {
-      step: "precheck",
-      status: statusCheck.clean ? "success" : "failure",
-      message: statusCheck.clean
-        ? "Working tree is clean"
-        : `Working tree is dirty:\n${statusCheck.output}`,
-      durationMs: Date.now() - precheckStart,
-    }
-    steps.push(precheckStep)
-
-    if (!statusCheck.clean) {
-      const reason = "Aborted: working tree has uncommitted changes"
-      const report = buildReport({
-        runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun,
-        durationMs: Date.now() - runStart, steps, updated: false, reason,
-        installRun: { status: "skipped", reason: "precheck failed" },
-        restartRun: { status: "skipped", reason: "precheck failed" },
-        healthStatus: "skipped",
-      })
-      await logRun(report)
-      return report
-    }
-
-    // ── Background path ───────────────────────────────────────────────────────
-    if (background) {
-      set.status = 202
-
-      await logRun(buildReport({
-        runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun,
-        durationMs: 0, steps,
-        updated: false,
-        reason: "background run accepted — in progress",
-        installRun: { status: "skipped", reason: "pending" },
-        restartRun: { status: "skipped", reason: "pending" },
-        healthStatus: "skipped",
-      }))
-
-      setImmediate(() => {
-        runBackgroundSteps({ repo, service, runId, startedAt, runStart, branch, installMode, restartMode, dryRun, steps })
-          .catch((err) => console.error(`[update] background run ${runId} failed:`, err))
-      })
-
-      const accepted: UpdateAccepted = {
-        runId,
-        serviceId: service.id,
-        repoId: repo.id,
-        startedAt,
-        branch,
-        status: "accepted",
-        message: "Update accepted — running in background. Poll /logs for the result.",
-      }
-      return accepted
-    }
-
-    // ── Synchronous path ──────────────────────────────────────────────────────
-
-    let updated = false
-    let reason = ""
-
-    // ── Step 2: Fetch ──────────────────────────────────────────────────────────
-    if (!dryRun) {
-      const fetchStep = await gitFetch(repo.repoPath)
-      steps.push(fetchStep)
-      if (fetchStep.status === "failure") {
-        reason = "Fetch failed"
-        const report = buildReport({ runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun, durationMs: Date.now() - runStart, steps, updated: false, reason, installRun: { status: "skipped", reason: "fetch failed" }, restartRun: { status: "skipped", reason: "fetch failed" }, healthStatus: "skipped" })
-        await logRun(report)
-        return report
-      }
-    } else {
-      steps.push(skipped("fetch", "dry run"))
-    }
-
-    // ── Step 3: Checkout ───────────────────────────────────────────────────────
-    if (!dryRun) {
-      const checkoutStep = await gitCheckout(repo.repoPath, branch)
-      steps.push(checkoutStep)
-      if (checkoutStep.status === "failure") {
-        reason = `Checkout of branch "${branch}" failed`
-        const report = buildReport({ runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun, durationMs: Date.now() - runStart, steps, updated: false, reason, installRun: { status: "skipped", reason: "checkout failed" }, restartRun: { status: "skipped", reason: "checkout failed" }, healthStatus: "skipped" })
-        await logRun(report)
-        return report
-      }
-    } else {
-      steps.push(skipped("checkout", "dry run"))
-    }
-
-    // ── Step 4: Pull ───────────────────────────────────────────────────────────
-    if (!dryRun) {
-      const pullStep = await gitPull(repo.repoPath, branch)
-      steps.push(pullStep)
-      if (pullStep.status === "failure") {
-        reason = "Pull failed"
-        const report = buildReport({ runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun, durationMs: Date.now() - runStart, steps, updated: false, reason, installRun: { status: "skipped", reason: "pull failed" }, restartRun: { status: "skipped", reason: "pull failed" }, healthStatus: "skipped" })
-        await logRun(report)
-        return report
-      }
-      updated = !pullStep.message.includes("Already up to date")
-      reason = pullStep.message
-    } else {
-      steps.push(skipped("pull", "dry run"))
-      reason = "Dry run — no mutations applied"
-    }
-
-    // ── Step 5: Dependency check ───────────────────────────────────────────────
-    let needsInstall = false
-    if (!dryRun) {
-      const depStart = Date.now()
-      needsInstall = await detectDependencyChanges(repo.repoPath)
-      steps.push({
-        step: "depCheck",
-        status: "success",
-        message: needsInstall ? "Dependency files changed" : "No dependency changes detected",
-        durationMs: Date.now() - depStart,
-      })
-    } else {
-      steps.push(skipped("depCheck", "dry run"))
-    }
-
-    // ── Step 6: Install ────────────────────────────────────────────────────────
-    if (dryRun || installMode === "never") {
-      const skipReason = dryRun ? "dry run" : "installMode=never"
-      steps.push(skipped("install", skipReason))
-      installRun = { status: "skipped", reason: skipReason }
-    } else if (installMode === "always" || needsInstall) {
-      const installStep = await runInstall(repo.repoPath, service)
-      steps.push(installStep)
-      installRun = {
-        status: installStep.status,
-        reason: installStep.message,
-        durationMs: installStep.durationMs,
-      }
-    } else {
-      steps.push(skipped("install", "no dependency changes (installMode=auto)"))
-      installRun = { status: "skipped", reason: "no dependency changes" }
-    }
-
-    // ── Step 7: Restart ────────────────────────────────────────────────────────
-    let healthCheckNeeded = !dryRun
-
-    if (dryRun || restartMode === "never") {
-      const skipReason = dryRun ? "dry run" : "restartMode=never"
-      steps.push(skipped("restart", skipReason))
-      restartRun = { status: "skipped", reason: skipReason }
-    } else if (restartMode === "always") {
-      const restartStart = Date.now()
-      const result = await restartWithTailnet(repo, service)
-      const durationMs = Date.now() - restartStart
-      steps.push({
-        step: "restart",
-        status: result.success ? "success" : "failure",
-        message: result.message,
-        durationMs,
-      })
-      restartRun = { status: result.success ? "success" : "failure", reason: result.message, durationMs }
-    } else {
-      steps.push(skipped("restart", "restartMode=auto — will check health first"))
-      restartRun = { status: "skipped", reason: "restartMode=auto — deferring to health check result" }
-    }
-
-    // ── Step 8: Health check ───────────────────────────────────────────────────
-    if (!healthCheckNeeded) {
-      steps.push(skipped("health", "dry run"))
-      healthStatus = "skipped"
-    } else {
-      const healthResult = await checkHealth(service)
-      healthStatus = healthResult.status
-      steps.push({
-        step: "health",
-        status: healthResult.status === "pass" ? "success" : "failure",
-        message: healthResult.detail ?? (healthResult.status === "pass" ? "Health check passed" : "Health check failed"),
-        durationMs: healthResult.durationMs,
-      })
-
-      if (restartMode === "auto" && healthResult.status === "fail") {
-        const restartStart = Date.now()
-        const result = await restartWithTailnet(repo, service)
-        const durationMs = Date.now() - restartStart
-        steps.push({
-          step: "restart",
-          status: result.success ? "success" : "failure",
-          message: `Auto-restart triggered (health failed): ${result.message}`,
-          durationMs,
-        })
-        restartRun = { status: result.success ? "success" : "failure", reason: `Health failure triggered restart: ${result.message}`, durationMs }
-
-        const retryHealth = await checkHealth(service)
-        healthStatus = retryHealth.status
-        steps.push({
-          step: "health-retry",
-          status: retryHealth.status === "pass" ? "success" : "failure",
-          message: retryHealth.detail ?? (retryHealth.status === "pass" ? "Health check passed after restart" : "Health check still failing after restart"),
-          durationMs: retryHealth.durationMs,
-        })
-      }
-    }
-
-    // ── Report ─────────────────────────────────────────────────────────────────
-    const report = buildReport({
-      runId, serviceId: service.id, repoId: repo.id, startedAt, branch, dryRun,
-      durationMs: Date.now() - runStart,
-      steps, updated, reason, installRun, restartRun, healthStatus,
-    })
-    await logRun(report)
-    return report
-  },
-  {
-    params: t.Object({ repoId: t.String(), serviceId: t.String() }),
-    body: t.Object({
-      branch: t.Optional(t.String()),
-      installMode: t.Optional(t.Union([t.Literal("auto"), t.Literal("always"), t.Literal("never")])),
-      restartMode: t.Optional(t.Union([t.Literal("auto"), t.Literal("always"), t.Literal("never")])),
-      dryRun: t.Optional(t.Boolean()),
-      background: t.Optional(t.Boolean()),
-    }),
-    detail: { summary: "Trigger git update workflow", tags: ["Update"] },
-  }
-)
-
-function buildReport(args: {
-  runId: string
-  serviceId: string
-  repoId: string
-  startedAt: string
-  branch: string
-  dryRun: boolean
-  durationMs: number
-  steps: StepResult[]
-  updated: boolean
-  reason: string
-  installRun: InstallRunResult
-  restartRun: RestartRunResult
-  healthStatus: RunReport["healthStatus"]
-}): RunReport {
+function buildReport(
+  run: UpdateRun,
+  service: ServiceConfig,
+  git: GitOutcome,
+  outcome: ServiceOutcome,
+  durationMs = Date.now() - run.runStart,
+): RunReport {
   return {
-    runId: args.runId,
-    serviceId: args.serviceId,
-    repoId: args.repoId,
-    startedAt: args.startedAt,
-    durationMs: args.durationMs,
-    branch: args.branch,
-    dryRun: args.dryRun,
-    updated: args.updated,
-    reason: args.reason,
-    installRun: args.installRun,
-    restartRun: args.restartRun,
-    healthStatus: args.healthStatus,
-    steps: args.steps,
+    runId: run.runId,
+    serviceId: service.id,
+    repoId: run.repo.id,
+    scope: run.scope,
+    startedAt: run.startedAt,
+    durationMs,
+    branch: run.branch,
+    dryRun: run.dryRun,
+    updated: git.updated,
+    reason: git.reason,
+    installRun: outcome.installRun,
+    restartRun: outcome.restartRun,
+    healthStatus: outcome.healthStatus,
+    steps: [...git.steps, ...outcome.steps],
   }
 }
+
+function skippedOutcome(reason: string): ServiceOutcome {
+  return {
+    steps: [],
+    installRun: { status: "skipped", reason },
+    restartRun: { status: "skipped", reason },
+    healthStatus: "skipped",
+  }
+}
+
+/**
+ * Pull once, then finish each service in turn. Every service gets its own run
+ * log entry under the shared runId, so per-service logs show repo updates too.
+ */
+async function executeUpdate(run: UpdateRun, services: ServiceConfig[], precheck: GitOutcome) {
+  const git = precheck.abortedBy ? precheck : await runGitSteps(run, precheck)
+  const installs = new Map<string, StepResult>()
+  const outcomes: ServiceOutcome[] = []
+  const reports: RunReport[] = []
+
+  for (const service of services) {
+    const outcome = git.abortedBy
+      ? skippedOutcome(git.abortedBy)
+      : await runServiceSteps(run, service, git.needsInstall, installs)
+    const report = buildReport(run, service, git, outcome)
+    await logRun(report)
+    outcomes.push(outcome)
+    reports.push(report)
+  }
+  return { git, outcomes, reports }
+}
+
+/** Log an "in progress" entry per service, then run the workflow after responding. */
+async function acceptInBackground(
+  run: UpdateRun,
+  services: ServiceConfig[],
+  precheck: GitOutcome,
+): Promise<UpdateAccepted> {
+  const pending = { ...precheck, reason: "background run accepted — in progress" }
+  for (const service of services) {
+    await logRun(buildReport(run, service, pending, skippedOutcome("pending"), 0))
+  }
+
+  setImmediate(() => {
+    executeUpdate(run, services, precheck)
+      .catch((err) => console.error(`[update] background run ${run.runId} failed:`, err))
+  })
+
+  return {
+    runId: run.runId,
+    repoId: run.repo.id,
+    startedAt: run.startedAt,
+    branch: run.branch,
+    status: "accepted",
+    message: "Update accepted — running in background. Poll /logs for the result.",
+  }
+}
+
+function combineHealth(outcomes: ServiceOutcome[]): RunReport["healthStatus"] {
+  if (outcomes.some((o) => o.healthStatus === "fail")) return "fail"
+  return outcomes.every((o) => o.healthStatus === "pass") ? "pass" : "skipped"
+}
+
+/** The agent token cannot restart processes, so it cannot force one here either. */
+function isForcedRestartRefused(scope: TokenScope | null, body: UpdateRequest): boolean {
+  return scope === "agent" && body.restartMode === "always"
+}
+
+const FORCED_RESTART_ERROR = {
+  error: 'Forbidden: the agent token cannot use restartMode "always"',
+}
+
+// ── Routes ────────────────────────────────────────────────────────────────────
+
+const updateBody = t.Object({
+  branch: t.Optional(t.String()),
+  installMode: t.Optional(t.Union([t.Literal("auto"), t.Literal("always"), t.Literal("never")])),
+  restartMode: t.Optional(t.Union([t.Literal("auto"), t.Literal("always"), t.Literal("never")])),
+  dryRun: t.Optional(t.Boolean()),
+  background: t.Optional(t.Boolean()),
+})
+
+export const updateRoute = new Elysia({ prefix: "/repos/:repoId" })
+  // POST /repos/:repoId/update
+  .post(
+    "/update",
+    async ({ params, body, headers, set }) => {
+      const scope = validateToken(headers)
+      if (isForcedRestartRefused(scope, body)) {
+        set.status = 403
+        return FORCED_RESTART_ERROR
+      }
+
+      const repo = requireRepo(params.repoId)
+      const run = startRun(repo, body, scope)
+      const precheck = await runPrecheck(run)
+      if (body.background && !precheck.abortedBy) {
+        set.status = 202
+        return acceptInBackground(run, repo.services, precheck)
+      }
+
+      const { git, outcomes } = await executeUpdate(run, repo.services, precheck)
+      const report: RepoRunReport = {
+        runId: run.runId,
+        repoId: repo.id,
+        scope: run.scope,
+        startedAt: run.startedAt,
+        durationMs: Date.now() - run.runStart,
+        branch: run.branch,
+        dryRun: run.dryRun,
+        updated: git.updated,
+        reason: git.reason,
+        healthStatus: combineHealth(outcomes),
+        steps: git.steps,
+        services: outcomes.map((outcome, i) => ({ serviceId: repo.services[i].id, ...outcome })),
+      }
+      return report
+    },
+    {
+      params: t.Object({ repoId: t.String() }),
+      body: updateBody,
+      detail: { summary: "Pull a repo once and refresh all its services", tags: ["Update"] },
+    },
+  )
+
+  // POST /repos/:repoId/services/:serviceId/update
+  .post(
+    "/services/:serviceId/update",
+    async ({ params, body, headers, set }) => {
+      const scope = validateToken(headers)
+      if (isForcedRestartRefused(scope, body)) {
+        set.status = 403
+        return FORCED_RESTART_ERROR
+      }
+
+      const { repo, service } = requireService(params.serviceId)
+      const run = startRun(repo, body, scope)
+      const precheck = await runPrecheck(run)
+      if (body.background && !precheck.abortedBy) {
+        set.status = 202
+        return { ...await acceptInBackground(run, [service], precheck), serviceId: service.id }
+      }
+
+      const { reports } = await executeUpdate(run, [service], precheck)
+      return reports[0]
+    },
+    {
+      params: t.Object({ repoId: t.String(), serviceId: t.String() }),
+      body: updateBody,
+      detail: { summary: "Trigger git update workflow", tags: ["Update"] },
+    },
+  )

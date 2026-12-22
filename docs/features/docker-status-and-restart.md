@@ -36,6 +36,9 @@ In scope:
   starts again.
 - Restart: `docker restart --time 10 <validated-id>`, for the `application`
   container only.
+- Console output (read-only): `docker logs --tail <n> --timestamps
+  <validated-id>` for the `application` or `tailnet` container. Agents can
+  read it as well as the dashboard (see [who can do what](#who-can-do-what)).
 
 Out of scope:
 
@@ -43,7 +46,7 @@ Out of scope:
 - `compose up` and `compose down`
 - `exec`
 - remove
-- streaming container logs
+- live-streaming container logs (polling a bounded tail is enough for now)
 - Tailscale sidecar troubleshooting (see [deferred](#deferred-tailnet-sidecar-refresh-and-troubleshooting))
 
 ### What start can't recover
@@ -106,9 +109,59 @@ These rules apply to start, stop and restart.
    the duration. `runLogger` currently stores service-scoped `RunReport` and
    `LifecycleRunReport` entries. Add a repo-scoped `ContainerActionReport`
    type, or a sibling logger, rather than overloading those.
-5. **Auth.** Use the existing token and IP allowlist middleware
-   ([src/middleware/auth.ts](../../src/middleware/auth.ts)). The actions
-   don't get their own credentials.
+5. **Auth.** These routes need the full-access token; see
+   [who can do what](#who-can-do-what).
+
+### Who can do what
+
+Agents such as Hermes don't get container controls for now. Start, stop and
+restart are dashboard actions. Agents *can* read console output, because
+that's what helps them troubleshoot after a pull.
+
+| Capability | Dashboard | Agents |
+|---|---|---|
+| Docker status on `GET /v1/repos` | Yes | Yes |
+| Console output | Yes | Yes |
+| Start, stop, restart | Yes | No |
+| Git update (pull) | Yes | Yes. This is the main thing agents need; see [Priority 3](../ROADMAP.md#priority-3-hermes-integration) |
+
+This relies on the scoped agent token added in Roadmap Priority 3
+([agent token](../ROADMAP.md#agent-token)):
+
+- `SOURCEMANAGER_TOKEN` stays the full-access token that the dashboard uses.
+- `SOURCEMANAGER_AGENT_TOKEN`, used by Hermes, is allowed on Docker status and
+  console output. It gets `403` on the container action routes.
+- When this lands, add the console output route to
+  [agent-instructions.md](../agent-instructions.md), but not the action
+  routes.
+
+### Console output
+
+`GET /v1/repos/:repoId/containers/logs?role=application&tail=200`
+
+- `role` is `application` (the default) or `tailnet`. The container is
+  resolved by label, the same as for actions, and never by an ID from the
+  request.
+- `tail` defaults to 200 and is capped at 1000. An optional `since`, such as
+  `10m` or an ISO time, narrows the window, which helps an agent read only
+  what came after its pull.
+- Bound the command's time and output size. Return the lines with their Docker
+  timestamps and the stream they came from (stdout or stderr), plus a
+  `truncated` flag.
+- Don't write the output to SourceManager's own logs, and don't cache it on
+  disk. App output can contain secrets. Access depends on the token alone,
+  because redacting secrets reliably isn't possible.
+- The dashboard shows it in a collapsible **Console** panel on the card. The
+  panel refreshes while open, and can switch between the app and Tailscale
+  containers. The Tailscale view is also the first step toward the
+  [deferred troubleshooting](#deferred-tailnet-sidecar-refresh-and-troubleshooting).
+
+Expected agent flow after pushing to GitHub:
+
+1. Call the Git update route for the repo.
+2. Poll `GET /v1/repos/:repoId` until local and Tailnet health pass.
+3. If health doesn't recover, read console output with `since` set to the
+   pull time, and report or fix the error in the next push.
 
 ### Routes
 
@@ -120,10 +173,12 @@ In [src/routes/repos.ts](../../src/routes/repos.ts):
   - `POST /v1/repos/:repoId/containers/start`
   - `POST /v1/repos/:repoId/containers/stop`
   - `POST /v1/repos/:repoId/containers/restart`
-- Responses:
+  - `GET /v1/repos/:repoId/containers/logs`
+- Action responses:
   - `202` with the audit entry ID
   - `404` for an unknown repo
   - `409` for wrong state, no unique container, the lock or the cooldown
+  - `403` when called with the agent token
   - `503` when Docker is unavailable
 
 Document the new routes in [docs/openapi.yaml](../openapi.yaml).
@@ -186,6 +241,8 @@ controls above are the requirement, not the exact placement.
 |---|---|
 | Observer service, types, `GET` route fields, tests | Small (about 1 day) |
 | Start, stop and restart routes, shared lock and cooldown, audit report, tests | Small |
+| Console output route and its agent-scope rules, tests | Small |
+| Console panel on the card | Small |
 | Card badges and Start/Stop/Restart controls, UI tests | Small to medium, depending on the dashboard review |
 
 Each action after the first adds little work. All three share the same
@@ -216,6 +273,17 @@ lookup, lock, audit and route handling.
   - success
   - app not running (`409`)
   - zero or more than one `application` matches
+- Console output cases:
+  - tail cap enforced
+  - `since` filter
+  - stderr lines labeled
+  - output truncated at the size cap
+  - `tailnet` role
+  - no container for the role (`404`)
+- Token scope cases:
+  - the agent token can read Docker status and console output
+  - the agent token gets `403` on start, stop and restart
+  - the full token can do everything
 - Shared cases:
   - unknown repo
   - lock held
@@ -232,11 +300,11 @@ lookup, lock, audit and route handling.
   4. Click Stop. Check that the app goes down, the sidecar stays up, and the
      app is still stopped after restarting Docker Desktop. Then click Start.
   5. Check that every action is in the audit log.
+  6. As Hermes, push a change that breaks startup, then call the update route
+     and read console output. Check that the error is visible.
 
 ## Open questions
 
-- Should **Hermes** be allowed to call start, stop and restart, or should
-  they stay dashboard actions?
 - Should the dashboard **offer** a restart when health doesn't recover after
   a source-only pull? It shouldn't restart automatically.
 
