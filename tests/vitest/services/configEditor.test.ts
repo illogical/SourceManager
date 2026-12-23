@@ -395,3 +395,12 @@ describe("applyEditableConfig", () => {
     expect(written.repos[0].services[0].installCommand).toBeUndefined()
   })
 })
+
+it("keeps the docker block when the dashboard saves the config", async () => {
+  const content = structuredClone(minimalConfig)
+  const docker = { service: "web", rebuildOnUpdate: true }
+  Object.assign(content.repos[0].services[0], { docker })
+  const path = makeTmp(content)
+  await applyEditableConfig(readEditableConfig(path), path, () => {})
+  expect(JSON.parse(readFileSync(path, "utf-8")).repos[0].services[0].docker).toEqual(docker)
+})

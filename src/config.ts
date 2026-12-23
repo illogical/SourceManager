@@ -1,6 +1,7 @@
 import { join, dirname, isAbsolute, posix, relative, resolve, sep, win32 } from "path"
 import { fileURLToPath } from "url"
 import { readFileSync } from "fs"
+import { COMPOSE_SERVICE_RE } from "./services/compose"
 import type {
   AppConfig,
   ProjectsFileConfig,
@@ -279,6 +280,18 @@ function validateService(svc: ServiceConfig, repoId: string, serviceIds: Set<str
   svc.allowedIps ??= []
   for (const cidr of svc.allowedIps) {
     if (!isValidCidr(cidr)) abort(`Service "${svc.id}" allowedIps contains invalid CIDR: "${cidr}"`)
+  }
+
+  if (svc.docker !== undefined) {
+    if (typeof svc.docker !== "object" || svc.docker === null) {
+      abort(`Service "${svc.id}" docker must be an object`)
+    }
+    if (typeof svc.docker.service !== "string" || !COMPOSE_SERVICE_RE.test(svc.docker.service)) {
+      abort(`Service "${svc.id}" docker.service must be a Compose service name`)
+    }
+    if (svc.docker.rebuildOnUpdate !== undefined && typeof svc.docker.rebuildOnUpdate !== "boolean") {
+      abort(`Service "${svc.id}" docker.rebuildOnUpdate must be a boolean`)
+    }
   }
 
   // Tailnet fields (optional — validated but not acted on until SO-6)

@@ -229,3 +229,20 @@ describe("config accessors", () => {
     expect(all.some((e) => e.service.id === "my-app-web")).toBe(true)
   })
 })
+
+describe("validateConfig — docker", () => {
+  const withDocker = (docker: unknown) => {
+    const cfg = validConfig()
+    cfg.repos[0].services[0] = { ...validService(), docker } as never
+    return () => validateConfig(cfg)
+  }
+
+  it("accepts a Compose service, with or without rebuildOnUpdate", () => {
+    expect(withDocker({ service: "memory-dev", rebuildOnUpdate: true })).not.toThrow()
+    expect(withDocker({ service: "memory" })).not.toThrow()
+  })
+
+  it.each([null, "memory", {}, { service: "--help" }, { service: "a b" }, { service: "a", rebuildOnUpdate: "yes" }])(
+    "rejects %j", (docker) => { expect(withDocker(docker)).toThrow(ConfigError) },
+  )
+})

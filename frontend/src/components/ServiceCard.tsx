@@ -12,7 +12,8 @@ interface Props {
   onStart: (repoId: string, serviceId: string) => Promise<void>
   onStop: (repoId: string, serviceId: string) => Promise<void>
   onRestart: (repoId: string, serviceId: string) => Promise<void>
-  onUpdate: (repoId: string, serviceId: string) => Promise<void>
+  /** May resolve with a message to show on the card. */
+  onUpdate: (repoId: string, serviceId: string) => Promise<string | void>
   tailnetStatus?: TailscaleServiceCheck | null
   onTailnetToggle?: (serviceId: string, enabled: boolean) => Promise<void>
 }
@@ -29,6 +30,7 @@ export default function ServiceCard({
 }: Props) {
   const [pendingAction, setPendingAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const { lifecycle, tailnet } = service
   const state = lifecycle.state
@@ -36,11 +38,12 @@ export default function ServiceCard({
   const isRunning = state === "running" || state === "starting"
   const isStopping = state === "stopping"
 
-  async function run(name: string, fn: () => Promise<void>) {
+  async function run(name: string, fn: () => Promise<string | void>) {
     setPendingAction(name)
     setActionError(null)
+    setNotice(null)
     try {
-      await fn()
+      setNotice((await fn()) ?? null)
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -159,6 +162,12 @@ export default function ServiceCard({
           {actionError ?? lifecycle.lastError}
         </div>
       ) : null}
+
+      {notice && (
+        <div className={`${styles.message} ${styles.notice}`} role="status">
+          {notice}
+        </div>
+      )}
     </article>
   )
 }

@@ -1,4 +1,4 @@
-import { render, screen, act, within } from "@testing-library/react"
+import { render, screen, act, within, fireEvent } from "@testing-library/react"
 import { vi, beforeEach } from "vitest"
 import RepoList from "../components/RepoList"
 import * as client from "../api/client"
@@ -98,5 +98,28 @@ describe("RepoList", () => {
     expect(spy).toHaveBeenCalledTimes(2)
 
     vi.useRealTimers()
+  })
+})
+
+describe("updating a Docker service", () => {
+  async function clickUpdate(step: { status: "skipped" | "failure"; message: string }) {
+    const repo = makeRepo("mem")
+    repo.services[0].docker = { service: "mem" }
+    vi.spyOn(client, "listRepos").mockResolvedValue({ repos: [repo] })
+    vi.spyOn(client, "updateServiceInBackground").mockResolvedValue({
+      runId: "r", reason: "Pulled", healthStatus: "pass", steps: [{ step: "rebuild", ...step }],
+    })
+    await act(async () => { render(<RepoList />) })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Update service" })) })
+  }
+
+  it("shows why the container was not rebuilt", async () => {
+    await clickUpdate({ status: "skipped", message: "To deploy it, run: docker compose" })
+    expect(screen.getByRole("status")).toHaveTextContent("To deploy it, run: docker compose")
+  })
+
+  it("shows a failed build as an error", async () => {
+    await clickUpdate({ status: "failure", message: "build broke" })
+    expect(screen.getByRole("alert")).toHaveTextContent("Update failed at rebuild: build broke")
   })
 })

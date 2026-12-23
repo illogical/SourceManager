@@ -76,6 +76,15 @@ export default function RepoList() {
   }
 
   async function handleUpdate(repoId: string, serviceId: string) {
+    const service = repos?.find((r) => r.id === repoId)?.services.find((s) => s.id === serviceId)
+    if (service?.docker) {
+      const report = await client.updateServiceInBackground(repoId, serviceId)
+      await Promise.all([fetchRepos(), fetchTailscale()])
+      const failed = report.steps.find((s) => s.status === "failure")
+      if (failed) throw new Error(`Update failed at ${failed.step}: ${failed.message}`)
+      return report.steps.find((s) => s.step === "rebuild")?.message ?? report.reason
+    }
+
     await client.updateService(repoId, serviceId, {
       installMode: "auto",
       restartMode: "auto",

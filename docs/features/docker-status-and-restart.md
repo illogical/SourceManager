@@ -42,8 +42,10 @@ In scope:
 
 Out of scope:
 
-- rebuild
-- `compose up` and `compose down`
+- a standalone rebuild control. Rebuilding happens only as part of a Git update,
+  for services that set `docker.rebuildOnUpdate`; see the
+  [README](../../README.md#docker-compose-services)
+- `compose down`, and `compose up` outside that update
 - `exec`
 - remove
 - live-streaming container logs (polling a bounded tail is enough for now)
@@ -123,7 +125,7 @@ that's what helps them troubleshoot after a pull.
 | Docker status on `GET /v1/repos` | Yes | Yes |
 | Console output | Yes | Yes |
 | Start, stop, restart | Yes | No |
-| Git update (pull) | Yes | Yes. This is the main thing agents need; see [Priority 3](../ROADMAP.md#priority-3-hermes-integration) |
+| Git update (pull, plus rebuild of services that opted in) | Yes | Yes, but no forced rebuild. This is the main thing agents need; see [Priority 3](../ROADMAP.md#priority-3-hermes-integration) |
 
 This relies on the scoped agent token added in Roadmap Priority 3
 ([agent token](../ROADMAP.md#agent-token)):
@@ -188,8 +190,9 @@ Document the new routes in [docs/openapi.yaml](../openapi.yaml).
 `docker restart` and `docker start` reuse the existing container. They don't
 re-read the Compose file, rebuild the image or reinstall dependencies. After a
 pull that sets `rebuildRequired` (lockfile, Dockerfile or Compose changes),
-neither one is enough. The card should keep showing **Rebuild required** and
-say that the rebuild is still done by hand.
+neither one is enough. The Git update rebuilds services that set
+`docker.rebuildOnUpdate`. For the others, the card should keep showing
+**Rebuild required** and say that the rebuild is done by hand.
 
 ## Dashboard design
 

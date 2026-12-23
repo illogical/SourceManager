@@ -105,6 +105,11 @@ export async function detectDependencyChanges(repoPath: string): Promise<boolean
   return changedFiles.some((file) => depPatterns.some((pat) => pat.test(file.split("/").pop() ?? "")))
 }
 
+export async function gitHeadCommit(repoPath: string): Promise<string | null> {
+  const result = await spawnGit(["rev-parse", "HEAD"], repoPath)
+  return result.exitCode === 0 ? result.stdout : null
+}
+
 export async function gitCurrentBranch(repoPath: string): Promise<string> {
   const result = await spawnGit(["rev-parse", "--abbrev-ref", "HEAD"], repoPath)
   return result.exitCode === 0 ? result.stdout : "unknown"

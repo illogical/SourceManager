@@ -27,6 +27,7 @@ tiny-tower over VS Code Remote should become the exception.
 | Runtime | **Bun** (Bun + Elysia API, React + Vite dashboard). The Node/Express "unified portal" on `single-process` is abandoned. |
 | Host | SourceManager runs natively on **Windows tiny-tower** and advertises `svc:sourcemanager`. |
 | App hosting target | [Docker project hosting](features/docker-project-hosting/README.md): each project runs in its own Compose stack with a Tailscale sidecar, and SourceManager becomes a read-only status portal plus Git update portal. |
+| Docker deploys | An update may rebuild a Compose service that sets `docker.rebuildOnUpdate`. MemoryApi development does; production is deployed by hand. Agents can trigger it only for a commit that isn't deployed yet. |
 | First agent client | Hermes |
 | Push-to-live | Hermes for on-demand updates, plus a **daily** SourceManager scheduled pull with a catch-up run at startup. No GitHub Actions or webhooks. See [scheduled updates](features/scheduled-updates.md). |
 
@@ -56,8 +57,6 @@ tiny-tower over VS Code Remote should become the exception.
   tiny-tower.
 - Optionally run Vitest with `bunx --bun vitest` so tests run on Bun instead of
   Node.
-- Decide what to do with the unmerged `less-clutter` UI commit: cherry-pick it
-  or drop it.
 - Gate: `bun run test:all`, `bunx tsc --noEmit`, and `bun run frontend:build`
   all pass.
 
@@ -153,22 +152,23 @@ either use it or remove it.
 
 ## Branch disposition
 
-No branch is deleted without explicit approval.
+No branch is deleted without explicit approval. The old branches were cleaned up
+with approval on 2026-12-22; `master` is the only long-lived branch.
 
 | Branch | Disposition |
 |---|---|
 | `master` | Baseline: Bun, child-process manager, named Tailscale Services |
-| `docker-support` | Current work. Holds the Docker hosting plan set and this roadmap |
-| `origin/single-process` | **Superseded.** Node/Express migration, which conflicts with the Bun decision |
-| `process-handling` / `origin/process-handling` | **Superseded** by Docker hosting, which removes process ownership. Mine it for ideas only |
-| `origin/less-clutter` | One unmerged UI commit (`8ebce7e`). Cherry-pick or drop in Priority 1 |
-| `origin/sourcemanager-health-tag` | `buildTag` on `/health` folded into Priority 3, using the Git commit instead of the hardcoded value. Can be deleted once approved |
+| `docker-support` | Deleted. Merged in #2 |
+| `single-process` | **Superseded** and deleted; kept as tag `archive/single-process`. Node/Express migration, which conflicts with the Bun decision |
+| `process-handling` | **Superseded** by Docker hosting and deleted; kept as tag `archive/process-handling`. Mine it for ideas only |
+| `less-clutter` | Deleted. Its changes were already in `master` |
+| `sourcemanager-health-tag` | Deleted. `buildTag` on `/health` replaced it, using the Git commit |
 
 ## Superseded plans
 
 - [service-stop-functionality.md](features/service-stop-functionality.md)
 - [service-persistence-and-startup-reconciliation.md](features/service-persistence-and-startup-reconciliation.md)
-- The `unified-node-express-portal` plan set, which exists only on `origin/single-process`
+- The `unified-node-express-portal` plan set, which exists only in the tag `archive/single-process`
 
 ## Open questions
 

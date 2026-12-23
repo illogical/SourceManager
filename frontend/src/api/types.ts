@@ -78,6 +78,8 @@ export interface ServiceSummary {
   scriptName: string
   tags: string[]
   allowedIps: string[]
+  /** Set when Docker Compose owns the service. */
+  docker?: { service: string; rebuildOnUpdate?: boolean } | null
   lifecycle: Lifecycle
   tailnet: TailnetInfo | null
 }
@@ -103,6 +105,21 @@ export interface UpdateRequest {
   installMode?: "auto" | "always" | "never"
   restartMode?: "auto" | "always" | "never"
   dryRun?: boolean
+  background?: boolean
+}
+
+export interface UpdateStep {
+  step: string
+  status: "pending" | "success" | "failure" | "skipped"
+  message: string
+}
+
+/** The parts of a run log entry the dashboard reads. */
+export interface UpdateReport {
+  runId: string
+  reason: string
+  healthStatus: "pass" | "fail" | "skipped"
+  steps: UpdateStep[]
 }
 
 // ── Config edit ────────────────────────────────────────────────────────────────

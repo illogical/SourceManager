@@ -4,10 +4,13 @@ import { validateToken } from "../middleware/auth"
 import {
   gitCheckout,
   gitFetch,
+  gitHeadCommit,
   gitPull,
   gitStatus,
   detectDependencyChanges,
 } from "../services/git"
+import { manualRebuildCommand, rebuildComposeService } from "../services/compose"
+import { getDeployedCommit, recordDeployedCommit } from "../services/deployments"
 import { checkHealth } from "../services/healthCheck"
 import { runInstall } from "../services/installer"
 import { processManager } from "../services/processManager"
@@ -18,6 +21,7 @@ import {
   tailscaleExecutor,
 } from "../services/tailscale"
 import type {
+  DockerServiceConfig,
   InstallMode,
   InstallRunResult,
   RepoConfig,
@@ -157,6 +161,67 @@ async function runGitSteps(run: UpdateRun, precheck: GitOutcome): Promise<GitOut
   }
 }
 
+/** Decide whether a Compose service needs a rebuild, and do it if so. */
+async function runRebuild(run: UpdateRun, service: ServiceConfig, docker: DockerServiceConfig): Promise<StepResult> {
+  const { repo, restartMode, dryRun } = run
+  if (dryRun) return skipped("rebuild", "dry run")
+  if (restartMode === "never") return skipped("rebuild", "restartMode=never")
+  if (!docker.rebuildOnUpdate) {
+    return skipped(
+      "rebuild",
+      `"${service.id}" is not rebuilt automatically. To deploy it, run: ${manualRebuildCommand(docker.service)}`,
+    )
+  }
+
+  // Compare with the last successful build, not with this pull: that way a
+  // failed build is retried, and commits pulled by hand are deployed too.
+  const commit = await gitHeadCommit(repo.repoPath)
+  if (restartMode !== "always" && commit && commit === await getDeployedCommit(service.id)) {
+    return skipped("rebuild", `Commit ${commit.slice(0, 7)} is already deployed`)
+  }
+
+  const step = await rebuildComposeService(repo.repoPath, docker.service)
+  if (step.status === "success" && commit) await recordDeployedCommit(service.id, commit)
+  return step
+}
+
+/**
+ * Steps 6–8 for a Compose service: rebuild in place of install and restart,
+ * then check health. Never installs on the host or starts a native process.
+ */
+async function runDockerServiceSteps(
+  run: UpdateRun,
+  service: ServiceConfig,
+  docker: DockerServiceConfig,
+): Promise<ServiceOutcome> {
+  const installReason = "dependencies are installed in the Docker image"
+  const rebuild = await runRebuild(run, service, docker)
+  const steps = [skipped("install", installReason), rebuild]
+  const installRun: InstallRunResult = { status: "skipped", reason: installReason }
+  const restartRun: RestartRunResult = {
+    status: rebuild.status,
+    reason: rebuild.message,
+    durationMs: rebuild.durationMs,
+  }
+
+  if (run.dryRun) {
+    steps.push(skipped("health", "dry run"))
+    return { steps, installRun, restartRun, healthStatus: "skipped" }
+  }
+
+  const health = await checkHealth(service)
+  steps.push({
+    step: "health",
+    status: health.status === "pass" ? "success" : "failure",
+    message: health.detail ?? (health.status === "pass" ? "Health check passed" : "Health check failed"),
+    durationMs: health.durationMs,
+  })
+  // After a failed build the old container may still answer. The new code is
+  // not live, so don't let the caller read that as a pass.
+  const healthStatus = rebuild.status === "failure" ? "fail" : health.status
+  return { steps, installRun, restartRun, healthStatus }
+}
+
 /**
  * Steps 6–8 for one service: install, restart, health check. `installs` is
  * shared across a run so services with the same install command install once.
@@ -167,6 +232,8 @@ async function runServiceSteps(
   needsInstall: boolean,
   installs: Map<string, StepResult>,
 ): Promise<ServiceOutcome> {
+  if (service.docker) return runDockerServiceSteps(run, service, service.docker)
+
   const { repo, installMode, restartMode, dryRun } = run
   const steps: StepResult[] = []
   let installRun: InstallRunResult
@@ -304,6 +371,11 @@ async function executeUpdate(run: UpdateRun, services: ServiceConfig[], precheck
   return { git, outcomes, reports }
 }
 
+/** Repos with an update in flight. Two at once would race on the same checkout. */
+const updatingRepos = new Set<string>()
+
+const UPDATE_IN_PROGRESS_ERROR = { error: "An update is already running for this repo" }
+
 /** Log an "in progress" entry per service, then run the workflow after responding. */
 async function acceptInBackground(
   run: UpdateRun,
@@ -318,6 +390,7 @@ async function acceptInBackground(
   setImmediate(() => {
     executeUpdate(run, services, precheck)
       .catch((err) => console.error(`[update] background run ${run.runId} failed:`, err))
+      .finally(() => updatingRepos.delete(run.repo.id))
   })
 
   return {
@@ -327,6 +400,37 @@ async function acceptInBackground(
     branch: run.branch,
     status: "accepted",
     message: "Update accepted — running in background. Poll /logs for the result.",
+  }
+}
+
+/** Run or accept one update, refusing a second for the same repo meanwhile. */
+async function withRepoLock<T>(
+  run: UpdateRun,
+  services: ServiceConfig[],
+  background: boolean | undefined,
+  set: { status?: number | string },
+  toReport: (result: Awaited<ReturnType<typeof executeUpdate>>) => T,
+): Promise<T | UpdateAccepted | typeof UPDATE_IN_PROGRESS_ERROR> {
+  const repoId = run.repo.id
+  if (updatingRepos.has(repoId)) {
+    set.status = 409
+    return UPDATE_IN_PROGRESS_ERROR
+  }
+
+  updatingRepos.add(repoId)
+  let handedOff = false
+  try {
+    const precheck = await runPrecheck(run)
+    if (background && !precheck.abortedBy) {
+      const accepted = await acceptInBackground(run, services, precheck)
+      handedOff = true
+      set.status = 202
+      return accepted
+    }
+    return toReport(await executeUpdate(run, services, precheck))
+  } finally {
+    // A background run releases the repo itself when it finishes.
+    if (!handedOff) updatingRepos.delete(repoId)
   }
 }
 
@@ -367,28 +471,23 @@ export const updateRoute = new Elysia({ prefix: "/repos/:repoId" })
 
       const repo = requireRepo(params.repoId)
       const run = startRun(repo, body, scope)
-      const precheck = await runPrecheck(run)
-      if (body.background && !precheck.abortedBy) {
-        set.status = 202
-        return acceptInBackground(run, repo.services, precheck)
-      }
-
-      const { git, outcomes } = await executeUpdate(run, repo.services, precheck)
-      const report: RepoRunReport = {
-        runId: run.runId,
-        repoId: repo.id,
-        scope: run.scope,
-        startedAt: run.startedAt,
-        durationMs: Date.now() - run.runStart,
-        branch: run.branch,
-        dryRun: run.dryRun,
-        updated: git.updated,
-        reason: git.reason,
-        healthStatus: combineHealth(outcomes),
-        steps: git.steps,
-        services: outcomes.map((outcome, i) => ({ serviceId: repo.services[i].id, ...outcome })),
-      }
-      return report
+      return withRepoLock(run, repo.services, body.background, set, ({ git, outcomes }) => {
+        const report: RepoRunReport = {
+          runId: run.runId,
+          repoId: repo.id,
+          scope: run.scope,
+          startedAt: run.startedAt,
+          durationMs: Date.now() - run.runStart,
+          branch: run.branch,
+          dryRun: run.dryRun,
+          updated: git.updated,
+          reason: git.reason,
+          healthStatus: combineHealth(outcomes),
+          steps: git.steps,
+          services: outcomes.map((outcome, i) => ({ serviceId: repo.services[i].id, ...outcome })),
+        }
+        return report
+      })
     },
     {
       params: t.Object({ repoId: t.String() }),
@@ -409,14 +508,8 @@ export const updateRoute = new Elysia({ prefix: "/repos/:repoId" })
 
       const { repo, service } = requireService(params.serviceId)
       const run = startRun(repo, body, scope)
-      const precheck = await runPrecheck(run)
-      if (body.background && !precheck.abortedBy) {
-        set.status = 202
-        return { ...await acceptInBackground(run, [service], precheck), serviceId: service.id }
-      }
-
-      const { reports } = await executeUpdate(run, [service], precheck)
-      return reports[0]
+      const result = await withRepoLock(run, [service], body.background, set, ({ reports }) => reports[0])
+      return "status" in result ? { ...result, serviceId: service.id } : result
     },
     {
       params: t.Object({ repoId: t.String(), serviceId: t.String() }),

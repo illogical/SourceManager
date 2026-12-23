@@ -25,6 +25,14 @@ export interface ProjectsFileServerConfig {
 
 // ── Service config (one runnable process) ─────────────────────────────────────
 
+/** Marks a service as owned by Docker Compose rather than SourceManager. */
+export interface DockerServiceConfig {
+  /** Service name in the repo's docker-compose.yml. */
+  service: string
+  /** Rebuild and replace the container when an update brings a new commit. */
+  rebuildOnUpdate?: boolean
+}
+
 export interface ServiceConfig {
   id: string
   displayName: string
@@ -36,6 +44,7 @@ export interface ServiceConfig {
   tags: string[]
   installCommand?: string | null
   allowedIps: string[]
+  docker?: DockerServiceConfig
   // Tailnet metadata — optional; validated in SO-2 but not acted on until SO-6
   tailnetHostname?: string
   tailnetDomain?: string

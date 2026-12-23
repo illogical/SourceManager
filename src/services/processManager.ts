@@ -227,6 +227,11 @@ export class ProcessManager {
    * the port's owner would take down all containers, not just this service.
    */
   async getDockerRefusal(service: ServiceConfig, portPid?: number | null): Promise<string | null> {
+    // Checked first: a stopped container leaves its port free, and a native
+    // process must not take its place.
+    if (service.docker) {
+      return `"${service.id}" is managed by Docker Compose. Use docker compose in that project instead.`
+    }
     const pid = portPid === undefined ? await this._findPidOnPort(service.port) : portPid
     if (pid === null || !await this._isProtectedPid(pid)) return null
     return `Port ${service.port} for "${service.id}" is published by Docker (PID ${pid}). Manage it with docker compose instead.`

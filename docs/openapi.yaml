@@ -435,6 +435,16 @@ components:
           items:
             type: string
           example: []
+        docker:
+          type: [object, 'null']
+          description: Set when Docker Compose owns the service.
+          required: [service]
+          properties:
+            service:
+              type: string
+              example: memory-dev
+            rebuildOnUpdate:
+              type: boolean
         tailnet:
           oneOf:
             - $ref: '#/components/schemas/TailnetInfo'
@@ -684,6 +694,10 @@ paths:
         command share one install. A dirty worktree or failed git step stops the run before
         any service is touched; the response is still `200`, with the cause in `reason`.
         Each service gets a run log entry with the same `runId`.
+
+        Docker Compose services replace install and restart with a `rebuild` step, reported in
+        `restartRun`. It runs only for services that opted in, when the checked-out commit
+        is not deployed yet. If it fails, `healthStatus` is `fail`.
       tags: [Update]
       parameters:
         - name: repoId
@@ -716,6 +730,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: An update is already running for this repo.
 
   /v1/repos/{repoId}/services/{serviceId}:
     get:
@@ -905,6 +921,7 @@ paths:
         Runs the full safe update state machine against the service's repo.
         Steps: precheck → fetch → checkout → pull → depCheck → install → restart → health → health-retry.
         Any step failure short-circuits remaining steps (recorded as `skipped`).
+        For Docker Compose services, a `rebuild` step replaces install and restart.
       tags: [Update]
       parameters:
         - name: repoId
@@ -942,6 +959,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: An update is already running for this repo.
 
   /v1/tailscale/status:
     get:

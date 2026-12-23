@@ -1,6 +1,7 @@
 # Runtime data (do not commit)
 data/projects.json
 data/state.json
+data/deployments.json
 data/logs/
 data/backups/
 data/project-events.ndjson

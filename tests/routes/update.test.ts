@@ -1,5 +1,5 @@
-import { describe, it, expect, mock, beforeEach } from "bun:test"
-import type { RepoConfig, RepoRunReport, RunReport, ServiceConfig } from "../../src/types"
+import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test"
+import type { RepoConfig, RepoRunReport, RunReport, ServiceConfig, StepResult } from "../../src/types"
 
 // ── Module mocks (must be top-level so bun:test can hoist them) ──────────────
 
@@ -70,6 +70,7 @@ const mockGitPull = mock(() =>
   Promise.resolve({ step: "pull", status: "success", message: "Pulled 3 commits", durationMs: 200 })
 )
 const mockDetectDependencyChanges = mock(() => Promise.resolve(false))
+const mockGitHeadCommit = mock((): Promise<string | null> => Promise.resolve("new-commit"))
 
 mock.module("../../src/services/git", () => ({
   gitStatus: mockGitStatus,
@@ -77,6 +78,21 @@ mock.module("../../src/services/git", () => ({
   gitCheckout: mockGitCheckout,
   gitPull: mockGitPull,
   detectDependencyChanges: mockDetectDependencyChanges,
+  gitHeadCommit: mockGitHeadCommit,
+}))
+
+// Compose mocks — the deployment record is real behavior, kept in memory
+const mockRebuild = mock((_path: string, _service: string): Promise<StepResult> =>
+  Promise.resolve({ step: "rebuild", status: "success", message: "Rebuilt", durationMs: 5 })
+)
+mock.module("../../src/services/compose", () => ({
+  rebuildComposeService: mockRebuild,
+  manualRebuildCommand: (service: string) => `docker compose up -d --build ${service}`,
+}))
+const deployed = new Map<string, string>()
+mock.module("../../src/services/deployments", () => ({
+  getDeployedCommit: async (id: string) => deployed.get(id) ?? null,
+  recordDeployedCommit: async (id: string, commit: string) => { deployed.set(id, commit) },
 }))
 
 // Health check mock — default pass
@@ -553,5 +569,95 @@ describe("POST /v1/repos/:repoId/update", () => {
 
   it("returns 404 for an unknown repo", async () => {
     expect((await updateRepo({}, "missing")).status).toBe(404)
+  })
+})
+
+describe("POST /v1/repos/:repoId/update — Docker Compose services", () => {
+  const production: ServiceConfig = { ...testService, id: "app-prod", docker: { service: "app" } }
+  const development: ServiceConfig = {
+    ...testService, id: "app-dev", docker: { service: "app-dev", rebuildOnUpdate: true },
+  }
+
+  beforeEach(() => {
+    deployed.clear()
+    mockRebuild.mockClear()
+    testRepo.services = [production, development]
+  })
+  afterEach(() => { testRepo.services = [] })
+
+  async function update(body: object) {
+    const app = await buildApp()
+    const res = await app.handle(new Request(`http://localhost/v1/repos/${testRepo.id}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-DevServer-Token": TEST_TOKEN },
+      body: JSON.stringify(body),
+    }))
+    return { status: res.status, body: (await res.json()) as RepoRunReport }
+  }
+
+  it("rebuilds only the service that opted in, once per commit", async () => {
+    const { body } = await update({})
+    expect(mockRebuild.mock.calls).toEqual([[testRepo.repoPath, "app-dev"]])
+    expect(body.services.map((s) => s.restartRun.status)).toEqual(["skipped", "success"])
+    expect(body.services[0].restartRun.reason).toContain("docker compose up -d --build app")
+
+    await update({})
+    expect(mockRebuild).toHaveBeenCalledTimes(1)
+  })
+
+  it("reports a failed build even if the old container is healthy, and retries it", async () => {
+    mockRebuild.mockImplementationOnce(() =>
+      Promise.resolve({ step: "rebuild", status: "failure", message: "build broke", durationMs: 5 })
+    )
+    const { body } = await update({})
+    expect(body.healthStatus).toBe("fail")
+    expect(body.services[1]).toMatchObject({ healthStatus: "fail", restartRun: { status: "failure", reason: "build broke" } })
+
+    mockGitPull.mockImplementation(() =>
+      Promise.resolve({ step: "pull", status: "success", message: "Already up to date", durationMs: 5 })
+    )
+    expect((await update({})).body.healthStatus).toBe("pass")
+    expect(mockRebuild).toHaveBeenCalledTimes(2)
+  })
+
+  it("never installs on the host or starts a native process", async () => {
+    mockDetectDependencyChanges.mockImplementation(() => Promise.resolve(true))
+    mockCheckHealth.mockImplementation(() => Promise.resolve({ status: "fail", durationMs: 5 } as never))
+    await update({ installMode: "always" })
+    expect(mockRunInstall).not.toHaveBeenCalled()
+    expect(mockRestart).not.toHaveBeenCalled()
+    expect(mockPrepareTailscale).not.toHaveBeenCalled()
+  })
+
+  it("follows restartMode and dryRun", async () => {
+    await update({ restartMode: "never" })
+    await update({ dryRun: true })
+    expect(mockRebuild).not.toHaveBeenCalled()
+
+    deployed.set("app-dev", "new-commit")
+    await update({ restartMode: "always" })
+    expect(mockRebuild.mock.calls).toEqual([[testRepo.repoPath, "app-dev"]])
+  })
+
+  it("does not rebuild when the pull fails", async () => {
+    mockGitPull.mockImplementation(() =>
+      Promise.resolve({ step: "pull", status: "failure", message: "diverged", durationMs: 5 })
+    )
+    await update({})
+    expect(mockRebuild).not.toHaveBeenCalled()
+  })
+
+  it("refuses a second update until a background one finishes", async () => {
+    let finish = () => {}
+    mockRebuild.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ step: "rebuild", status: "success", message: "Rebuilt", durationMs: 5 })
+    }))
+    expect((await update({ background: true })).status).toBe(202)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect((await update({})).status).toBe(409)
+
+    finish()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect((await update({})).status).toBe(200)
   })
 })

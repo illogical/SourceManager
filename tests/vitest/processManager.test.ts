@@ -245,6 +245,15 @@ describe("ProcessManager — ports published by Docker", () => {
     expect(pm.getProcess("test-service")).toBeNull()
   })
 
+  it("refuses a Compose service even when its container is down", async () => {
+    const pm = makePm()
+    pm._findPidOnPort = vi.fn(async () => null)
+    const result = await pm.start(makeRepo(), { ...makeService(), docker: { service: "app" } })
+    expect(result.success).toBe(false)
+    expect(result.message).toContain("managed by Docker Compose")
+    expect(pm._spawnProcess).not.toHaveBeenCalled()
+  })
+
   it("allows a service whose port has an ordinary owner", async () => {
     const pm = makePm()
     pm._findPidOnPort = vi.fn(async () => 22222)

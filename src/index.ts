@@ -12,8 +12,7 @@ import { RepoNotFoundError, ServiceNotFoundError } from "./config"
 import { checkHealth } from "./services/healthCheck"
 import {
   prepareTailscaleForStop,
-  restoreTailscaleWhenReady,
-  getNamedServiceConfig,
+  reconcileTailscaleAtStartup,
   tailscaleExecutor,
 } from "./services/tailscale"
 
@@ -121,12 +120,7 @@ const app = new Elysia()
 for (const repo of config.repos) {
   for (const service of repo.services) {
     void checkHealth(service).then(async (health) => {
-      const named = getNamedServiceConfig(service)
-      if (health.status === "pass" && named?.desiredEnabled) {
-        await restoreTailscaleWhenReady(service, async () => true, tailscaleExecutor, 1, 0)
-      } else if (health.status === "fail") {
-        await prepareTailscaleForStop(service, tailscaleExecutor)
-      }
+      await reconcileTailscaleAtStartup(service, health.status === "pass", tailscaleExecutor)
     }).catch((err) => {
       console.warn(`[Tailscale] Startup reconciliation failed for "${service.id}": ${(err as Error).message}`)
     })

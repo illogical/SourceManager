@@ -12,6 +12,7 @@ import {
   prepareTailscaleForStop,
   readMachineStatus,
   readServeConfig,
+  reconcileTailscaleAtStartup,
   serializeExecutor,
   serviceNameToCliName,
   type TailscaleExecutor,
@@ -164,5 +165,21 @@ describe("named Tailscale Service helpers", () => {
       ["serve", "get-config", "--all"],
       ["serve", "drain", "svc:devplanner-api"],
     ])
+  })
+})
+
+describe("reconcileTailscaleAtStartup", () => {
+  const advertised = JSON.stringify({
+    services: { "svc:devplanner-api": { endpoints: { "tcp:443": "http://127.0.0.1:17103" } } },
+  })
+
+  it("drains an unhealthy native service but leaves a Compose service alone", async () => {
+    const native = new FakeExecutor({ "serve get-config --all": advertised })
+    await reconcileTailscaleAtStartup(service, false, native)
+    expect(native.calls).toContainEqual(["serve", "drain", "svc:devplanner-api"])
+
+    const compose = new FakeExecutor({ "serve get-config --all": advertised })
+    await reconcileTailscaleAtStartup({ ...service, docker: { service: "app" } }, false, compose)
+    expect(compose.calls).toEqual([])
   })
 })

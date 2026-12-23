@@ -206,9 +206,10 @@ SourceManager itself but leaves the applications it started running.
 
 The task only starts SourceManager. Managed applications remain controlled
 through the dashboard or lifecycle API. The exception is a service whose port is
-published by Docker: SourceManager reports its health but refuses to start, stop
-or restart it, because the port's owner is Docker Desktop itself. Use
-`docker compose` in that project.
+published by Docker, or that has a `docker` block in its config: SourceManager
+reports its health but refuses to start, stop or restart it. Use `docker compose`
+in that project. An update can still
+[rebuild its container](#docker-compose-services).
 
 ---
 
@@ -320,6 +321,32 @@ All fields are optional. Defaults: branch from repo config, `installMode=auto`, 
 | | `always` | Always restart after update |
 | | `never` | Never restart (health check still runs) |
 | `dryRun` | `true` | Runs precheck only; skips all mutations |
+| `background` | `true` | Returns `202` with a `runId`; poll the service logs for the result |
+
+Only one update runs per repo at a time. A second gets `409`.
+
+#### Docker Compose services
+
+A service with a `docker` block is deployed by rebuilding its container:
+
+```json
+"docker": { "service": "memory-dev", "rebuildOnUpdate": true }
+```
+
+- `service` is the service name in the repo's `docker-compose.yml`.
+- With `rebuildOnUpdate: true`, an update runs `docker compose up -d --build` for
+  that service when the checked-out commit isn't the one SourceManager last built
+  successfully (`data/deployments.json`). A failed build is therefore retried by
+  the next update.
+- Without it, the update only pulls, and the result gives the command to deploy by
+  hand. MemoryApi production works this way.
+- `restartMode: "always"` forces the rebuild and `"never"` skips it.
+- Nothing is installed on the host, and no native process is started.
+- The result is the `rebuild` step and `restartRun`. If the build fails,
+  `healthStatus` is `fail` even when the old container still answers.
+- Builds can take minutes, so use `background: true`. The dashboard does.
+- At startup, SourceManager doesn't drain the service's Tailscale address when its
+  health check fails, because Docker may still be starting.
 
 ---
 
@@ -393,6 +420,7 @@ Runtime values are configured in environment files:
 | `installCommand` | No | Override install command entirely |
 | `allowedIps` | No | CIDR IP allowlist for this service |
 | `tags` | No | Arbitrary string tags |
+| `docker` | No | Marks a [Docker Compose service](#docker-compose-services) |
 
 **`packageManager: "auto"`** detects from lockfiles in the repo root:
 `bun.lockb` → bun, `pnpm-lock.yaml` → pnpm, `yarn.lock` → yarn, `package-lock.json` → npm, else → bun.

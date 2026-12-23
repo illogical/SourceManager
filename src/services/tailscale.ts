@@ -392,6 +392,23 @@ export async function restoreTailscaleWhenReady(
   warningByService.set(service.id, "Tailnet was not restored because the local service did not become healthy")
 }
 
+/**
+ * Bring one service's advertisement in line with its health at startup.
+ * Compose-owned services are never drained: after a reboot SourceManager can
+ * start before Docker, and nothing would advertise them again.
+ */
+export async function reconcileTailscaleAtStartup(
+  service: ServiceConfig,
+  healthy: boolean,
+  executor: TailscaleExecutor,
+): Promise<void> {
+  if (healthy) {
+    await restoreTailscaleWhenReady(service, async () => true, executor, 1, 0)
+  } else if (!service.docker) {
+    await prepareTailscaleForStop(service, executor)
+  }
+}
+
 export function clearTailscaleServiceMessages(serviceId: string): void {
   errorByService.delete(serviceId)
   warningByService.delete(serviceId)

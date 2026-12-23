@@ -184,6 +184,14 @@
   border: 1px solid rgba(244, 63, 94, 0.22);
   border-radius: 8px;
   padding: 8px 10px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.notice {
+  color: #dbeafe;
+  background: rgba(96, 165, 250, 0.12);
+  border-color: rgba(96, 165, 250, 0.22);
 }
 
 .controls {

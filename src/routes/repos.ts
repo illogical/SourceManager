@@ -59,6 +59,7 @@ function buildServiceSummary(service: ServiceConfig, lifecycle: ServiceLifecycle
     healthMode: service.healthMode,
     tags: service.tags,
     allowedIps: service.allowedIps,
+    docker: service.docker ?? null,
     lifecycle,
     tailnet: buildTailnet(service),
   }

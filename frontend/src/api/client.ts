@@ -1,6 +1,7 @@
 import type {
   ReposResponse,
   UpdateRequest,
+  UpdateReport,
   EditableConfig,
   ConfigResponse,
   ConfigValidateResponse,
@@ -140,6 +141,40 @@ export function updateService(
     method: "POST",
     body: JSON.stringify(body),
   })
+}
+
+const UPDATE_PENDING_REASON = "background run accepted — in progress"
+
+/**
+ * Update a service without holding one request open: an image build can take
+ * minutes. Resolves with the final report once the run is logged.
+ */
+export async function updateServiceInBackground(
+  repoId: string,
+  serviceId: string,
+  { pollMs = 3_000, timeoutMs = 15 * 60_000 } = {},
+): Promise<UpdateReport> {
+  const base = `/v1/repos/${repoId}/services/${serviceId}`
+  const accepted = await apiFetch<UpdateReport | { runId: string; status: "accepted" }>(`${base}/update`, {
+    method: "POST",
+    body: JSON.stringify({ background: true } satisfies UpdateRequest),
+  })
+  // A failed precheck is reported right away instead of running in the background.
+  if (!("status" in accepted)) return accepted
+
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+    try {
+      const { logs } = await apiFetch<{ logs: UpdateReport[] }>(`${base}/logs?n=20`)
+      const report = logs.find((log) => log.runId === accepted.runId && log.reason !== UPDATE_PENDING_REASON)
+      if (report) return report
+    } catch (err) {
+      // The build keeps going, so ride out a dropped connection.
+      if (err instanceof AuthError || err instanceof ApiError) throw err
+    }
+  }
+  throw new Error("The update is still running. Check the service's logs for the result.")
 }
 
 export function testConnection(): Promise<{ status: string }> {

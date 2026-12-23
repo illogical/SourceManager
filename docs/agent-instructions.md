@@ -64,6 +64,18 @@ Typical flow after a push:
    - The top-level `healthStatus` is `pass` only when every service is healthy.
      Check `services[]` to see which one failed.
 
+Docker services (those with a `docker` field, such as MemoryApi) deploy by
+rebuilding their container:
+
+- Always send `{"background": true}`, because a build can take minutes.
+- Read each service's `restartRun`. `success` means the new code is live.
+  `failure` means the build failed and `reason` holds the end of its output;
+  the old container may still be running.
+- `skipped` means nothing was rebuilt, and `reason` says why. Production is
+  usually deployed by hand; tell the user the pull is done and pass on the command.
+- `409` means an update is already running for that repo. Wait for it to finish.
+- After you push a fix for a failed build, call the update route again.
+
 Rules for Hermes:
 
 - Never force or discard changes. If the worktree is dirty, report it and stop.

@@ -13,6 +13,7 @@ import {
   getTailscaleStatus,
   enableTailscaleService,
   disableTailscaleService,
+  updateServiceInBackground,
 } from "../api/client"
 import type { EditableConfig } from "../api/types"
 
@@ -233,5 +234,31 @@ describe("Tailscale API functions", () => {
     expect(fetch.mock.calls[1][0]).toBe("/v1/tailscale/services/my-api/service/disable")
     expect(fetch.mock.calls[0][1].method).toBe("POST")
     expect(fetch.mock.calls[1][1].method).toBe("POST")
+  })
+})
+
+describe("updateServiceInBackground", () => {
+  const reply = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => "" })
+  const pending = { runId: "r1", reason: "background run accepted — in progress", steps: [] }
+  const done = { runId: "r1", reason: "Pulled", healthStatus: "pass", steps: [] }
+
+  it("polls the logs until its own run finishes", async () => {
+    setToken("t")
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(reply({ runId: "r1", status: "accepted" }))
+      .mockResolvedValueOnce(reply({ logs: [pending, { ...done, runId: "older" }] }))
+      .mockRejectedValueOnce(new TypeError("connection dropped"))
+      .mockResolvedValueOnce(reply({ logs: [done, pending] }))
+    vi.stubGlobal("fetch", fetchMock)
+    expect(await updateServiceInBackground("repo", "svc", { pollMs: 1 })).toEqual(done)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+  })
+
+  it("returns a failed precheck without polling", async () => {
+    setToken("t")
+    const fetchMock = vi.fn().mockResolvedValueOnce(reply(done))
+    vi.stubGlobal("fetch", fetchMock)
+    expect(await updateServiceInBackground("repo", "svc", { pollMs: 1 })).toEqual(done)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
