@@ -11,10 +11,11 @@
 	//   svc:sourcemanager     → http://127.0.0.1:17106  (SourceManager web + API)
 	//   svc:devplanner        → http://127.0.0.1:5173   (DevPlanner web)
 	//   svc:devplanner-api    → http://127.0.0.1:17103  (DevPlanner API)
-	//   svc:lmapi             → http://127.0.0.1:3111   (LMApi)
-	//   svc:memory            → http://127.0.0.1:17107  (MemoryApi)
+	//   svc:lmapi             → http://127.0.0.1:17100  (LMApi)
+	//   svc:memory            → http://127.0.0.1:17112  (MemoryApi)
+	//   svc:memory-dev        → http://127.0.0.1:17113  (MemoryApi dev)
 	//   svc:lmeval            → http://127.0.0.1:5177   (LMEval web)
-	//   svc:lmeval-api        → http://127.0.0.1:3200   (LMEval API)
+	//   svc:lmeval-api        → http://127.0.0.1:17105  (LMEval API)
 
 	"tagOwners": {
 		"tag:server":           ["autogroup:admin"],

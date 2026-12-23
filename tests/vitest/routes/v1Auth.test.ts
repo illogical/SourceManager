@@ -54,6 +54,7 @@ vi.mock("../../../src/services/runLogger", () => ({
 vi.mock("../../../src/services/processManager", () => ({
   processManager: {
     getProcess: () => null,
+    getDockerRefusal: async () => null,
     start: async () => ({ success: true, message: "Started" }),
     stop: async () => ({ success: true, alreadyStopped: false, message: "Stopped" }),
     restart: async () => ({ success: true, message: "Restarted" }),

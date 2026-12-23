@@ -79,6 +79,7 @@ export class ProcessManager {
   _checkHealth: (service: ServiceConfig) => ReturnType<typeof checkHealth> = checkHealth
   _isProcessAlive: (pid: number) => boolean = isProcessAlive
   _findPidOnPort: (port: number) => Promise<number | null> = findPidOnPort
+  _isProtectedPid: (pid: number) => Promise<boolean> = isDockerPid
   _spawnProcess: (command: string[], opts: object) => { pid: number; exited: Promise<number> } = (cmd, opts) => {
     const proc = Bun.spawn(cmd as string[], opts as Parameters<typeof Bun.spawn>[1])
     return { pid: proc.pid, exited: proc.exited }
@@ -220,6 +221,17 @@ export class ProcessManager {
 
   // ── Lifecycle ────────────────────────────────────────────────────────────────
 
+  /**
+   * Why this service must not be started or stopped here, or null when it may be.
+   * Docker Desktop itself listens on every published container port, so killing
+   * the port's owner would take down all containers, not just this service.
+   */
+  async getDockerRefusal(service: ServiceConfig, portPid?: number | null): Promise<string | null> {
+    const pid = portPid === undefined ? await this._findPidOnPort(service.port) : portPid
+    if (pid === null || !await this._isProtectedPid(pid)) return null
+    return `Port ${service.port} for "${service.id}" is published by Docker (PID ${pid}). Manage it with docker compose instead.`
+  }
+
   async start(repo: RepoConfig, service: ServiceConfig): Promise<StartResult> {
     // Idempotent for already-starting or running services
     const existing = this.processes.get(service.id)
@@ -235,6 +247,8 @@ export class ProcessManager {
     let portKillResult: StartResult["portKillResult"]
     const portOwner = this.portMap.get(service.port)
     const externalPid = await this._findPidOnPort(service.port)
+    const refusal = await this.getDockerRefusal(service, externalPid)
+    if (refusal) return { success: false, message: refusal }
 
     if (portOwner || externalPid) {
       portKillResult = await this.killPort(service.port)
@@ -356,6 +370,9 @@ export class ProcessManager {
     const repoId = repo?.id ?? trackedState?.repoId ?? "unknown"
 
     const portPidBefore = await this._findPidOnPort(service.port)
+    const refusal = await this.getDockerRefusal(service, portPidBefore)
+    if (refusal) return { success: false, alreadyStopped: false, message: refusal }
+
     addStep(steps, "inspect", "success", `tracked PID ${trackedPid ?? "none"}, port PID ${portPidBefore ?? "none"}`, runStart)
 
     if (!trackedState && !portPidBefore) {
@@ -468,6 +485,9 @@ export class ProcessManager {
   }
 
   async restart(repo: RepoConfig, service: ServiceConfig): Promise<StartResult> {
+    const refusal = await this.getDockerRefusal(service)
+    if (refusal) return { success: false, message: refusal }
+
     await this.stop(service, repo)
     await new Promise((resolve) => setTimeout(resolve, 300))
     return this.start(repo, service)
@@ -627,6 +647,23 @@ async function killProcessTree(pid: number): Promise<{ success: boolean; error?:
     return { success: false, error: stderr.trim() || stdout.trim() || `taskkill exited with code ${code}` }
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+const DOCKER_PROCESS_RE = /^"(com\.docker\.[^"]*|wslrelay\.exe|vpnkit[^"]*)"/im
+
+/** True for Docker Desktop's port-forwarding processes. */
+async function isDockerPid(pid: number): Promise<boolean> {
+  if (process.platform !== "win32") return false
+  try {
+    const proc = Bun.spawn(
+      ["tasklist", "/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"],
+      { stdout: "pipe", stderr: "pipe", windowsHide: true },
+    )
+    return DOCKER_PROCESS_RE.test(await new Response(proc.stdout).text())
+  } catch {
+    // Unidentified owner: refusing is recoverable, killing Docker Desktop is not.
+    return true
   }
 }
 

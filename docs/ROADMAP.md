@@ -36,7 +36,7 @@ tiny-tower over VS Code Remote should become the exception.
 |---|---|---|---|
 | 0 | Re-orient and document | This roadmap, README intent, and superseded plans marked | Done |
 | 1 | Dependency refresh on Bun | See [Priority 1](#priority-1-dependency-refresh) | Not started |
-| 2 | `svc:sourcemanager` working on tiny-tower | See [Priority 2](#priority-2-svcsourcemanager-on-tiny-tower) | Not started |
+| 2 | `svc:sourcemanager` working on tiny-tower | See [Priority 2](#priority-2-svcsourcemanager-on-tiny-tower) | In progress; second-device check pending |
 | 3 | Hermes integration | See [Priority 3](#priority-3-hermes-integration) | Code done; tiny-tower rollout pending |
 | 4 | Daily scheduled updates | [scheduled-updates.md](features/scheduled-updates.md) | Planned |
 | 5 | Docker project hosting | [docker-project-hosting/](features/docker-project-hosting/README.md), in its stated order | Planned |
@@ -63,20 +63,25 @@ tiny-tower over VS Code Remote should become the exception.
 
 ### Priority 2: `svc:sourcemanager` on tiny-tower
 
-Likely reasons the Tailnet URL isn't serving:
+Fixed on 2026-12-22:
 
-1. The startup task runs `bun run dev`. The Tailnet target `:17106` serves the
-   dashboard only from `frontend/dist`, which dev mode doesn't build. Change
-   startup so it builds the frontend and then serves (API watch mode is still
-   fine).
-2. The host must carry `tag:dev-service-host`, and the gitignored
-   `data/projects.json` must set `tailscaleServiceEnabled: true` for
-   `sourcemanager-api`.
-3. Tailscale Services don't hairpin. Test from a **second** Tailnet device, not
-   from tiny-tower itself.
+- The startup task builds the dashboard and runs `bun run start`, so `:17106`
+  serves the dashboard and the API. It uses a PowerShell path that survives
+  Store updates.
+- Tailscale reconciliation runs after the server listens. Before, SourceManager
+  could fail its own health check and drain `svc:sourcemanager`.
+- SourceManager refuses to start, stop or restart a service whose port is
+  published by Docker. Killing that port's owner would kill Docker Desktop.
+- `frontend/vite.config.ts` allows the SourceManager hostnames.
+- Tailscale commands run one at a time. In parallel, draining one service at
+  startup could undo advertising another.
+- The startup script's `Stop` ends the Bun process too, and a second instance
+  fails to start instead of silently sharing the port.
+- Vitest no longer overwrites `data/projects.json` when run from a `c:` path.
 
-Also fix `frontend/vite.config.ts`: its `allowedHosts` list contains
-copy-pasted DevPlanner hostnames.
+Still to verify: `https://sourcemanager.<tailnet>.ts.net` from a **second**
+Tailnet device (Tailscale Services don't hairpin), and an unattended start after
+a Windows logon.
 
 Verification checklist:
 [SO-6C registration and verification](features/SO-6C-service-registration-and-dashboard-ux.md#phase-2-verify-each-service-manual-checklist).

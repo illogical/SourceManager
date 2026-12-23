@@ -152,7 +152,22 @@ export function createTailscaleExecutor(timeoutMs = 8_000): TailscaleExecutor {
   }
 }
 
-export const tailscaleExecutor = createTailscaleExecutor()
+/**
+ * Run commands one at a time. Every `tailscale serve` change rewrites the whole
+ * shared serve config, so parallel changes silently undo each other.
+ */
+export function serializeExecutor(inner: TailscaleExecutor): TailscaleExecutor {
+  let last: Promise<unknown> = Promise.resolve()
+  return {
+    execute(args) {
+      const run = last.then(() => inner.execute(args))
+      last = run.catch(() => {})
+      return run
+    },
+  }
+}
+
+export const tailscaleExecutor = serializeExecutor(createTailscaleExecutor())
 
 function resolveTailscaleBinary(): string | null {
   const fromPath = Bun.which("tailscale")

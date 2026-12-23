@@ -44,12 +44,19 @@ vi.mock("../../../src/config", () => ({
 vi.mock("../../../src/services/processManager", () => ({
   processManager: {
     getProcess: vi.fn((): ServiceProcessState | null => null),
+    getDockerRefusal: vi.fn(async (): Promise<string | null> => null),
     getAllProcesses: vi.fn(() => []),
     isRunning: vi.fn(() => false),
     start: vi.fn(async () => ({ success: true, message: "Started", lifecycleState: "starting", pid: 1234 })),
     stop: vi.fn(async () => ({ success: true, alreadyStopped: false, message: "Stopped" })),
     restart: vi.fn(async () => ({ success: true, message: "Restarted", lifecycleState: "starting", pid: 1234 })),
   },
+}))
+
+vi.mock("../../../src/services/tailscale", () => ({
+  prepareTailscaleForStop: vi.fn(async () => ({ success: true, warning: null })),
+  restoreTailscaleWhenReady: vi.fn(async () => {}),
+  tailscaleExecutor: {},
 }))
 
 vi.mock("../../../src/services/healthCheck", () => ({
@@ -78,6 +85,7 @@ beforeEach(async () => {
     throw new Error(`Service not found: "${id}"`)
   })
   vi.spyOn(processManager, "getProcess").mockReturnValue(null)
+  vi.spyOn(processManager, "getDockerRefusal").mockResolvedValue(null)
   vi.spyOn(processManager, "start").mockResolvedValue({ success: true, message: "Started", lifecycleState: "starting", pid: 1234 })
   vi.spyOn(processManager, "stop").mockResolvedValue({ success: true, alreadyStopped: false, message: "Stopped", lifecycleState: "stopped" })
   vi.spyOn(processManager, "restart").mockResolvedValue({ success: true, message: "Restarted", lifecycleState: "starting", pid: 1234 })
@@ -241,6 +249,25 @@ describe("POST /v1/repos/:repoId/services/:serviceId/start", () => {
     expect(body.success).toBe(false)
     expect(body.diagnostics.code).toBe("SERVICE_SPAWN_FAILED")
     expect(body.diagnostics.command).toEqual(["npm", "run", "dev"])
+  })
+})
+
+describe("services whose port is published by Docker", () => {
+  it.each(["stop", "restart"] as const)("does not drain the Tailnet address on a refused %s", async (action) => {
+    const { processManager } = await import("../../../src/services/processManager")
+    const { prepareTailscaleForStop } = await import("../../../src/services/tailscale")
+    vi.mocked(prepareTailscaleForStop).mockClear()
+    const app = await buildApp()
+    const path = `/repos/my-repo/services/my-repo-web/${action}`
+
+    await app.handle(req(path, { method: "POST" }))
+    expect(prepareTailscaleForStop).toHaveBeenCalledTimes(1)
+
+    vi.mocked(processManager.getDockerRefusal).mockResolvedValue("published by Docker")
+    vi.mocked(processManager[action]).mockResolvedValue({ success: false, alreadyStopped: false, message: "published by Docker" })
+    const res = await app.handle(req(path, { method: "POST" }))
+    expect(res.status).toBe(500)
+    expect(prepareTailscaleForStop).toHaveBeenCalledTimes(1)
   })
 })
 

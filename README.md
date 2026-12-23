@@ -171,8 +171,9 @@ After building, `bun run start` serves everything on the configured
 ## Running on Windows Login
 
 Use the checked-in PowerShell utility to register an interactive Scheduled Task
-for your current Windows user. It runs `bun run dev` after logon, so a visible
-terminal shows both the backend and Vite output. It does not store your Windows
+for your current Windows user. After logon it builds the dashboard and runs
+`bun run start` in a visible terminal, so one port (`SOURCEMANAGER_PORT`) serves
+both the dashboard and the API. It does not store your Windows
 password or SourceManager token, and it does not require an elevated task.
 
 Install dependencies and create `.env` and `data/projects.json` before
@@ -199,12 +200,15 @@ Manage it with:
 
 `Install` and `Uninstall` are idempotent. The script resolves its repository and
 Bun executable with absolute paths, keeps launcher transcripts under
-`data/logs/`, and reports the API and Vite listener status without showing
-secrets. Closing the terminal ends that development session; use `Start` to
-open it again.
+`data/logs/`, and reports whether SourceManager is listening without showing
+secrets. Run `Stop` and then `Start` to load newly pulled SourceManager code. `Stop` ends
+SourceManager itself but leaves the applications it started running.
 
 The task only starts SourceManager. Managed applications remain controlled
-through the dashboard or lifecycle API.
+through the dashboard or lifecycle API. The exception is a service whose port is
+published by Docker: SourceManager reports its health but refuses to start, stop
+or restart it, because the port's owner is Docker Desktop itself. Use
+`docker compose` in that project.
 
 ---
 

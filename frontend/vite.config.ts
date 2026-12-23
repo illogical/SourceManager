@@ -56,8 +56,8 @@ export default defineConfig(({ command, mode }) => {
       allowedHosts: [
         'localhost',
         '127.0.0.1',
-        'devplanner',
-        'devplanner.bangus-city.ts.net',
+        'sourcemanager',
+        'sourcemanager.bangus-city.ts.net',
       ],
     },
   }

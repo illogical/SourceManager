@@ -32,23 +32,6 @@ processManager._onUnexpectedExit = async (serviceId) => {
   if (found) await prepareTailscaleForStop(found.service, tailscaleExecutor)
 }
 
-// Reconcile without blocking API startup. Healthy desired-on services are
-// restored; stopped services are left drained.
-for (const repo of config.repos) {
-  for (const service of repo.services) {
-    void checkHealth(service).then(async (health) => {
-      const named = getNamedServiceConfig(service)
-      if (health.status === "pass" && named?.desiredEnabled) {
-        await restoreTailscaleWhenReady(service, async () => true, tailscaleExecutor, 1, 0)
-      } else if (health.status === "fail") {
-        await prepareTailscaleForStop(service, tailscaleExecutor)
-      }
-    }).catch((err) => {
-      console.warn(`[Tailscale] Startup reconciliation failed for "${service.id}": ${(err as Error).message}`)
-    })
-  }
-}
-
 // Rotate old logs (keep 7 days)
 await rotateOldLogs()
 
@@ -128,7 +111,27 @@ const app = new Elysia()
     return { error: "Internal server error" }
   })
 
-  .listen(config.server.port)
+  // Elysia shares the port by default, so a leftover instance would keep
+  // answering some requests with old code. Fail to start instead.
+  .listen({ port: config.server.port, reusePort: false })
+
+// Reconcile without blocking API startup. Healthy desired-on services are
+// restored; stopped services are left drained. This must run after listen():
+// SourceManager checks itself too, and would otherwise drain its own address.
+for (const repo of config.repos) {
+  for (const service of repo.services) {
+    void checkHealth(service).then(async (health) => {
+      const named = getNamedServiceConfig(service)
+      if (health.status === "pass" && named?.desiredEnabled) {
+        await restoreTailscaleWhenReady(service, async () => true, tailscaleExecutor, 1, 0)
+      } else if (health.status === "fail") {
+        await prepareTailscaleForStop(service, tailscaleExecutor)
+      }
+    }).catch((err) => {
+      console.warn(`[Tailscale] Startup reconciliation failed for "${service.id}": ${(err as Error).message}`)
+    })
+  }
+}
 
 console.log(`
 ╔══════════════════════════════════════════════════╗

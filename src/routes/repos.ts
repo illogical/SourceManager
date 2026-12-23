@@ -82,6 +82,12 @@ function buildTailnet(service: ServiceConfig) {
   }
 }
 
+/** Drain before a stop or restart, unless processManager is going to refuse it. */
+async function prepareTailnet(service: ServiceConfig) {
+  if (await processManager.getDockerRefusal(service)) return null
+  return prepareTailscaleForStop(service, tailscaleExecutor)
+}
+
 export const reposRoute = new Elysia({ prefix: "/repos" })
   // GET /repos
   .get(
@@ -195,7 +201,7 @@ export const reposRoute = new Elysia({ prefix: "/repos" })
     async ({ params, set }) => {
       const repo = requireRepo(params.repoId)
       const { service } = requireService(params.serviceId)
-      const tailnetPreparation = await prepareTailscaleForStop(service, tailscaleExecutor)
+      const tailnetPreparation = await prepareTailnet(service)
       const result = await processManager.stop(service, repo)
       if (!result.success) set.status = 500
       return {
@@ -221,7 +227,7 @@ export const reposRoute = new Elysia({ prefix: "/repos" })
     async ({ params, set }) => {
       const repo = requireRepo(params.repoId)
       const { service } = requireService(params.serviceId)
-      const tailnetPreparation = await prepareTailscaleForStop(service, tailscaleExecutor)
+      const tailnetPreparation = await prepareTailnet(service)
       const result = await processManager.restart(repo, service)
       if (result.success) {
         void restoreTailscaleWhenReady(

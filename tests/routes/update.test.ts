@@ -99,8 +99,16 @@ mock.module("../../src/services/installer", () => ({
 const mockRestart = mock(() =>
   Promise.resolve({ success: true, message: "Restarted successfully" })
 )
+const mockGetDockerRefusal = mock((): Promise<string | null> => Promise.resolve(null))
+const mockPrepareTailscale = mock(() => Promise.resolve({ success: true, warning: null }))
+mock.module("../../src/services/tailscale", () => ({
+  prepareTailscaleForStop: mockPrepareTailscale,
+  restoreTailscaleWhenReady: mock(() => Promise.resolve()),
+  tailscaleExecutor: {},
+}))
 mock.module("../../src/services/processManager", () => ({
   processManager: {
+    getDockerRefusal: mockGetDockerRefusal,
     restart: mockRestart,
     getProcess: mock(() => null),
     isRunning: mock(() => false),
@@ -165,6 +173,8 @@ beforeEach(() => {
   mockRunInstall.mockClear()
   mockRestart.mockClear()
   mockLogRun.mockClear()
+  mockPrepareTailscale.mockClear()
+  mockGetDockerRefusal.mockImplementation(() => Promise.resolve(null))
 
   mockGitStatus.mockImplementation(() => Promise.resolve({ clean: true, output: "" }))
   mockGitFetch.mockImplementation(() =>
@@ -369,6 +379,18 @@ describe("POST /v1/repos/:repoId/services/:serviceId/update — restartMode", ()
     expect(mockRestart).not.toHaveBeenCalled()
     const body = (await res.json()) as Record<string, unknown>
     expect((body.restartRun as Record<string, unknown>).status).toBe("skipped")
+  })
+
+  it("neither drains nor restarts a service whose port is published by Docker", async () => {
+    mockCheckHealth.mockImplementation(() => Promise.resolve({ status: "fail" as const, durationMs: 40 }))
+    mockGetDockerRefusal.mockImplementation(() => Promise.resolve("published by Docker"))
+    const app = await buildApp()
+    const res = await app.handle(makeRequest(testRepo.id, testService.id, { restartMode: "auto" }))
+    const body = await res.json() as RunReport
+    expect(body.restartRun.status).toBe("failure")
+    expect(body.restartRun.reason).toContain("published by Docker")
+    expect(mockPrepareTailscale).not.toHaveBeenCalled()
+    expect(mockRestart).not.toHaveBeenCalled()
   })
 
   it("restartMode=auto triggers restart when health fails", async () => {

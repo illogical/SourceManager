@@ -12,6 +12,7 @@ import {
   prepareTailscaleForStop,
   readMachineStatus,
   readServeConfig,
+  serializeExecutor,
   serviceNameToCliName,
   type TailscaleExecutor,
 } from "../../../src/services/tailscale"
@@ -44,6 +45,29 @@ const service: ServiceConfig = {
   tailscaleServicePort: 443,
   tailscaleServiceTarget: "http://localhost:17103",
 }
+
+describe("serializeExecutor", () => {
+  it("never overlaps commands, and continues after one fails", async () => {
+    let active = 0
+    let maxActive = 0
+    const order: string[] = []
+    const executor = serializeExecutor({
+      async execute([name]) {
+        maxActive = Math.max(maxActive, ++active)
+        await new Promise((resolve) => setTimeout(resolve, 2))
+        active--
+        order.push(name)
+        if (name === "b") throw new Error("b failed")
+        return { stdout: name, stderr: "" }
+      },
+    })
+
+    const results = await Promise.allSettled(["a", "b", "c"].map((name) => executor.execute([name])))
+    expect(maxActive).toBe(1)
+    expect(order).toEqual(["a", "b", "c"])
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected", "fulfilled"])
+  })
+})
 
 describe("named Tailscale Service helpers", () => {
   it("normalizes names, targets, and expected URLs", () => {

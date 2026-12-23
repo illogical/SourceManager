@@ -33,6 +33,13 @@ function Resolve-BunPath {
 }
 
 function Resolve-PowerShellPath {
+    # Store installs resolve to a versioned folder that disappears on update.
+    # The app execution alias stays valid, so prefer it for the saved task.
+    $aliasPath = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\pwsh.exe"
+    if (Test-Path -LiteralPath $aliasPath) {
+        return $aliasPath
+    }
+
     $pwshCommand = Get-Command "pwsh.exe" -ErrorAction SilentlyContinue
     if ($null -ne $pwshCommand) {
         return $pwshCommand.Source
@@ -71,9 +78,8 @@ function Get-RegisteredSourceManagerTask {
     return Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 }
 
-function Get-ConfiguredPorts {
+function Get-ConfiguredPort {
     $apiPort = 17106
-    $frontendPort = 5173
 
     foreach ($environmentFileName in @(".env", ".env.local")) {
         $environmentPath = Join-Path $RepoRoot $environmentFileName
@@ -91,26 +97,7 @@ function Get-ConfiguredPorts {
         }
     }
 
-    $projectsPath = Join-Path $RepoRoot "data\projects.json"
-    if (Test-Path -LiteralPath $projectsPath -PathType Leaf) {
-        try {
-            $projects = Get-Content -LiteralPath $projectsPath -Raw | ConvertFrom-Json
-            if ($null -ne $projects.server.frontendPort) {
-                $candidate = [int] $projects.server.frontendPort
-                if ($candidate -ge 1 -and $candidate -le 65535) {
-                    $frontendPort = $candidate
-                }
-            }
-        }
-        catch {
-            Write-Warning "Could not read the frontend port from data\projects.json: $($_.Exception.Message)"
-        }
-    }
-
-    return [PSCustomObject] @{
-        Api = $apiPort
-        Frontend = $frontendPort
-    }
+    return $apiPort
 }
 
 function Get-PortListenerPids {
@@ -135,19 +122,46 @@ function Get-PortListenerPids {
 }
 
 function Write-PortStatus {
-    $ports = Get-ConfiguredPorts
-    foreach ($entry in @(
-        [PSCustomObject] @{ Name = "API"; Port = $ports.Api },
-        [PSCustomObject] @{ Name = "Vite"; Port = $ports.Frontend }
-    )) {
-        $listenerPids = @(Get-PortListenerPids -Port $entry.Port)
-        if ($listenerPids.Count -eq 0) {
-            Write-Host "$($entry.Name) port $($entry.Port): not listening"
-        }
-        else {
-            Write-Host "$($entry.Name) port $($entry.Port): listening (PID $($listenerPids -join ', '))"
-        }
+    $port = Get-ConfiguredPort
+    $listenerPids = @(Get-PortListenerPids -Port $port)
+    if ($listenerPids.Count -eq 0) {
+        Write-Host "SourceManager port ${port}: not listening"
     }
+    else {
+        Write-Host "SourceManager port ${port}: listening (PID $($listenerPids -join ', '))"
+    }
+}
+
+function Stop-SourceManagerListener {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int] $Port
+    )
+
+    # Ending the task closes its PowerShell window but leaves Bun running. Stop
+    # only that process: applications SourceManager started must keep running.
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $listenerPids = @(Get-PortListenerPids -Port $Port)
+        if ($listenerPids.Count -eq 0) {
+            return
+        }
+
+        foreach ($listenerPid in $listenerPids) {
+            $process = Get-CimInstance Win32_Process -Filter "ProcessId = $listenerPid"
+            if ($null -eq $process) {
+                continue
+            }
+            if ($process.Name -ne "bun.exe" -or $process.CommandLine -notmatch "\ssrc[\\/]index\.ts") {
+                Write-Warning "Port $Port is in use by $($process.Name) (PID $listenerPid), which is not SourceManager. It was left running."
+                return
+            }
+            Stop-Process -Id $listenerPid -Force -ErrorAction SilentlyContinue
+            Write-Host "Stopped SourceManager (PID $listenerPid)."
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Warning "Port $Port is still in use."
 }
 
 function Stop-SourceManagerTask {
@@ -172,13 +186,7 @@ function Stop-SourceManagerTask {
         Write-Host "Scheduled Task '$TaskName' is not running."
     }
 
-    $ports = Get-ConfiguredPorts
-    foreach ($port in @($ports.Api, $ports.Frontend)) {
-        $listenerPids = @(Get-PortListenerPids -Port $port)
-        if ($listenerPids.Count -gt 0) {
-            Write-Warning "Port $port is still listening on PID $($listenerPids -join ', '). The script will not kill an unverified port owner."
-        }
-    }
+    Stop-SourceManagerListener -Port (Get-ConfiguredPort)
 }
 
 function Install-SourceManagerTask {
@@ -211,7 +219,7 @@ function Install-SourceManagerTask {
         -Trigger $trigger `
         -Principal $principal `
         -Settings $settings `
-        -Description "Starts SourceManager development mode in a visible terminal when $userId logs in."
+        -Description "Builds the dashboard and starts SourceManager in a visible terminal when $userId logs in."
 
     $existingTask = Get-RegisteredSourceManagerTask
     Register-ScheduledTask -TaskName $TaskName -InputObject $task -Force | Out-Null
@@ -281,12 +289,12 @@ function Run-SourceManager {
     try {
         Start-Transcript -Path $transcriptPath -Append | Out-Null
         $transcriptStarted = $true
-        $Host.UI.RawUI.WindowTitle = "SourceManager Development Server"
+        $Host.UI.RawUI.WindowTitle = "SourceManager"
 
         Assert-StartupPrerequisites
         $bunPath = Resolve-BunPath
 
-        Write-Host "SourceManager development startup"
+        Write-Host "SourceManager startup"
         Write-Host "Started: $(Get-Date -Format o)"
         Write-Host "Repository: $RepoRoot"
         Write-Host "Bun: $bunPath"
@@ -294,14 +302,19 @@ function Run-SourceManager {
         Write-Host ""
 
         Set-Location -LiteralPath $RepoRoot
-        & $bunPath run dev
+        & $bunPath run frontend:build
+        if ($LASTEXITCODE -ne 0) {
+            throw "Dashboard build failed with code $LASTEXITCODE. SourceManager was not started."
+        }
+
+        & $bunPath run start
         $exitCode = $LASTEXITCODE
 
         if ($exitCode -ne 0) {
-            Write-Error "SourceManager development mode exited with code $exitCode." -ErrorAction Continue
+            Write-Error "SourceManager exited with code $exitCode." -ErrorAction Continue
         }
         else {
-            Write-Host "SourceManager development mode stopped."
+            Write-Host "SourceManager stopped."
         }
     }
     catch {

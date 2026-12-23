@@ -41,6 +41,9 @@ function skipped(step: string, reason: string): StepResult {
 }
 
 async function restartWithTailnet(repo: RepoConfig, service: ServiceConfig) {
+  const refusal = await processManager.getDockerRefusal(service)
+  if (refusal) return { success: false, message: refusal }
+
   await prepareTailscaleForStop(service, tailscaleExecutor)
   const result = await processManager.restart(repo, service)
   if (result.success) {

@@ -34,6 +34,7 @@ function makePm() {
   pm._persistState = false
   pm._isProcessAlive = vi.fn(() => false)
   pm._findPidOnPort = vi.fn(async () => null)
+  pm._isProtectedPid = vi.fn(async () => false)
   pm._checkHealth = vi.fn(async () => ({ status: "fail" as const, durationMs: 10 }))
   pm._killPid = vi.fn(async () => ({ success: true }))
   pm._logLifecycleRun = vi.fn(async () => {})
@@ -220,6 +221,34 @@ describe("ProcessManager.getLifecycleState", () => {
     const pm = makePm()
     await pm.start(makeRepo(), makeService())
     expect(pm.getLifecycleState("test-service")).toBe("starting")
+  })
+})
+
+describe("ProcessManager — ports published by Docker", () => {
+  function makeDockerPm() {
+    const pm = makePm()
+    pm._findPidOnPort = vi.fn(async () => 32784)
+    pm._isProtectedPid = vi.fn(async (pid: number) => pid === 32784)
+    return pm
+  }
+
+  it.each(["start", "stop", "restart"] as const)("refuses to %s without killing or spawning anything", async (action) => {
+    const pm = makeDockerPm()
+    const result = action === "stop"
+      ? await pm.stop(makeService(), makeRepo())
+      : await pm[action](makeRepo(), makeService())
+
+    expect(result.success).toBe(false)
+    expect(result.message).toContain("published by Docker")
+    expect(pm._killPid).not.toHaveBeenCalled()
+    expect(pm._spawnProcess).not.toHaveBeenCalled()
+    expect(pm.getProcess("test-service")).toBeNull()
+  })
+
+  it("allows a service whose port has an ordinary owner", async () => {
+    const pm = makePm()
+    pm._findPidOnPort = vi.fn(async () => 22222)
+    expect(await pm.getDockerRefusal(makeService())).toBeNull()
   })
 })
 
