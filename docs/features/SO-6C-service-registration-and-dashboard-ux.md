@@ -3,6 +3,7 @@
 **DevPlanner card:** SO-6C (implementation phase)  
 **Priority:** 6 (follows SO-4 config editor, which is complete)  
 **Status:** Implemented in repository — deployment and Tailnet action verification pending
+**Remaining verification (2026-12-22):** tracked as [Roadmap Priority 2](../ROADMAP.md#priority-2-svcsourcemanager-on-tiny-tower). Under the selected [Docker plan](./docker-project-hosting/README.md), only `svc:sourcemanager` stays on the Windows host. Register the other Services when their sidecars are built, not now.  
 **Depends on:** [SO-6C plan](./SO-6C-tailscale-services-named-services.md), [TailscalePolicyConfiguration.json](../TailscalePolicyConfiguration.json) applied to tailnet  
 
 ---

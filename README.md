@@ -6,6 +6,36 @@ A secure HTTP API that manages Git operations and server process lifecycle for w
 
 ---
 
+## Purpose and Workflow
+
+Edit code on any computer, push it to GitHub, and see it live on the always-on
+Windows dev server (**tiny-tower**) without working on that machine directly:
+
+1. Push a change to a project's default branch.
+2. SourceManager updates that project, either on demand when an agent such as
+   **Hermes** (or a person) asks, or through a planned
+   [daily scheduled pull](docs/features/scheduled-updates.md).
+3. SourceManager does a safe fast-forward pull on tiny-tower, and the project
+   reloads.
+4. The project is reachable from any Tailnet device at its named HTTPS URL.
+   SourceManager itself is at `https://sourcemanager.<tailnet>.ts.net`.
+
+## Current Status and Roadmap
+
+Priorities, decisions, and branch status live in
+[docs/ROADMAP.md](docs/ROADMAP.md). In short:
+
+- SourceManager stays on **Bun**. The Node/Express experiment on the
+  `single-process` branch is abandoned.
+- The selected direction for hosting the managed apps is
+  [Docker project hosting](docs/features/docker-project-hosting/README.md).
+  The process-management features below remain current until that plan
+  ships.
+- Next up: dependency refresh, then getting `svc:sourcemanager` working on
+  tiny-tower, then Hermes integration.
+
+---
+
 ## Overview
 
 SourceManager lets you manage a set of allowlisted Git repos through a token-authenticated REST API. Repos contain one or more runnable **services**, each with its own port, health URL, and process lifecycle. For each service you can:
@@ -231,13 +261,19 @@ X-DevServer-Token: your-strong-secret-token
 
 Requests without a valid token receive `401 Unauthorized`.
 
+Set the optional `SOURCEMANAGER_AGENT_TOKEN` to give an AI agent such as Hermes
+limited access. It can read repo and service status and logs, and call the update
+routes. Everything else (config, start/stop/restart, Tailscale) returns
+`403 Forbidden`, as does an update with `restartMode: "always"`. Run logs record
+which scope (`full` or `agent`) triggered each update.
+
 ---
 
 ## API Reference
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| GET | `/health` | No | API liveness check |
+| GET | `/health` | No | API liveness check, including the loaded commit (`buildTag`) |
 | GET | `/swagger` | No | Swagger UI (interactive docs) |
 | GET | `/swagger/json` | No | Raw OpenAPI spec |
 | GET | `/v1/repos` | Yes | List all repos with services and lifecycle state |
@@ -247,12 +283,16 @@ Requests without a valid token receive `401 Unauthorized`.
 | POST | `/v1/repos/:repoId/services/:serviceId/start` | Yes | Start the service |
 | POST | `/v1/repos/:repoId/services/:serviceId/stop` | Yes | Stop the service (idempotent) |
 | POST | `/v1/repos/:repoId/services/:serviceId/restart` | Yes | Restart the service |
+| POST | `/v1/repos/:repoId/update` | Yes | Git pull/branch switch once, then install/restart/health for every service |
 | POST | `/v1/repos/:repoId/services/:serviceId/update` | Yes | Git pull/branch switch + install/restart |
 | GET | `/v1/config` | Yes | Read editable config snapshot (excludes token) |
 | POST | `/v1/config/validate` | Yes | Validate proposed config; returns errors + diff |
 | POST | `/v1/config/apply` | Yes | Atomically write validated config to disk |
 
-### POST /v1/repos/:repoId/services/:serviceId/update
+### POST /v1/repos/:repoId/update and /v1/repos/:repoId/services/:serviceId/update
+
+The repo route pulls once and then handles every service in the repo; the service
+route handles one. Both take the same body.
 
 Triggers the full git update workflow: clean-tree check → fetch → checkout → pull (ff-only) → optional install → optional restart → health check.
 
@@ -314,14 +354,15 @@ Returns `{ "success": true, "changeCount": 2 }` or `422` with validation errors.
 | Field | Required | Description |
 |-------|----------|-------------|
 | `frontendPort` | No | Vite dev server port for `bun run dev:frontend` (default: `5173`) |
-| `allowedIps` | No | CIDR IP allowlist for the API |
+| `allowedIps` | No | IPv4/CIDR allowlist for every `/v1` route. Empty (default) allows everyone; see [Security Notes](#security-notes) |
 
 Runtime values are configured in environment files:
 
 | Variable | Description |
 |----------|-------------|
 | `SOURCEMANAGER_PORT` | API and production dashboard port |
-| `SOURCEMANAGER_TOKEN` | Shared token expected in `X-DevServer-Token` |
+| `SOURCEMANAGER_TOKEN` | Full-access token expected in `X-DevServer-Token` |
+| `SOURCEMANAGER_AGENT_TOKEN` | Optional limited token for agents; must differ from the full token |
 | `SOURCEMANAGER_WORKSPACE_PATH` | Absolute workspace visible to the running process |
 
 ### Repo fields
@@ -382,7 +423,11 @@ Services transition through four states: `starting` → `running` | `failed`, or
 ## Security Notes
 
 - **Rotate your token** periodically. Store it in a secrets manager or Windows Credential Store in production.
-- Use `allowedIps` to restrict access by CIDR range if the API is exposed on a shared network.
+- Use `server.allowedIps` to restrict `/v1` by CIDR range if the API is exposed on a shared network. Unlisted clients get `403`.
+  - Include `127.0.0.1` to keep the dashboard working on the host itself, and `100.64.0.0/10` for Tailnet clients. IPv6 client addresses can't be listed, so they are refused.
+  - Behind Tailscale Serve or the Vite dev proxy, the client address comes from `X-Forwarded-For`, which is trusted only on loopback connections.
+  - If you lock yourself out, fix `data/projects.json` on the host and restart.
+  - The per-service `allowedIps` field is stored but not enforced by SourceManager.
 - The API never executes arbitrary shell commands; all git operations use argument arrays via `Bun.spawn()`.
 - Only repos listed in `data/projects.json` can be managed.
 
@@ -393,8 +438,8 @@ Services transition through four states: `starting` → `running` | `failed`, or
 The project has two test runners:
 
 ```bash
-bun run test           # bun:test — config, middleware, services, routes (103 tests)
-bun run test:vitest    # Vitest — backend + frontend tests (141 tests)
+bun run test           # bun:test — config, middleware, services, routes (119 tests)
+bun run test:vitest    # Vitest — backend + frontend tests (232 tests)
 bun run test:frontend  # Vitest frontend only (54 tests, jsdom)
 bun run test:backend   # Vitest backend only (87 tests, node)
 bun run test:all       # all suites in sequence
@@ -412,13 +457,15 @@ Vitest runs separately to cover the backend config accessors, ProcessManager lif
 | File | Runner | Coverage |
 |------|--------|----------|
 | `tests/config.test.ts` | bun | Config validation: required fields, defaults, duplicate IDs |
-| `tests/middleware/auth.test.ts` | bun | IP allowlist matching, token validation |
+| `tests/middleware/auth.test.ts` | bun | IP allowlist matching, client IP resolution |
 | `tests/services/git.test.ts` | bun | `gitStatus`, `gitCheckout` (branch injection guards), `detectDependencyChanges` |
 | `tests/services/healthCheck.test.ts` | bun | Ping and full health check modes, connection failure, non-JSON bodies |
 | `tests/services/installer.test.ts` | bun | Lockfile detection priority, custom install commands, non-zero exit handling |
 | `tests/routes/update.test.ts` | bun | All update workflow paths: dryRun, dirty tree, installMode×3, restartMode×3, auth |
 | `tests/vitest/config.test.ts` | Vitest/node | Schema validation, config accessors (`getRepo`, `getService`, `getAllServices`, etc.) |
 | `tests/vitest/processManager.test.ts` | Vitest/node | Lifecycle state machine, health poll, idempotent stop, port tracking |
+| `tests/vitest/routes/v1Auth.test.ts` | Vitest/node | Every `/v1` route with no, wrong, agent and full token; IP allowlist; run log scope |
+| `tests/vitest/routes/health.test.ts` | Vitest/node | `buildTag` on `/health` |
 | `tests/vitest/routes/repos.test.ts` | Vitest/node | All 7 repos route handlers (GET list/detail/service/logs, POST start/stop/restart) |
 | `frontend/src/__tests__/client.test.ts` | Vitest/jsdom | API client: token helpers, auth errors, request headers, response parsing |
 | `frontend/src/__tests__/Settings.test.tsx` | Vitest/jsdom | Token form: save, test-connection, sign-out |

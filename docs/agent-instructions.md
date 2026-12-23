@@ -13,12 +13,68 @@ and server process lifecycle for web applications running on a Windows dev machi
 | Setting | Value |
 |---------|-------|
 | Base URL | `<BASE_URL>` (e.g. `http://192.168.x.x:17106` or Tailscale IP) |
-| Auth header | `X-DevServer-Token: <API_TOKEN>` |
+| Auth header | `X-DevServer-Token: <API_TOKEN>` (the agent token covers every step here) |
 | OpenAPI spec | `GET <BASE_URL>/swagger/json` |
 | Swagger UI | `GET <BASE_URL>/swagger` |
 
 Fetch `/swagger/json` first. Use it as your reference for all request and response shapes
 throughout this session.
+
+---
+
+## Hermes quick start
+
+Hermes is SourceManager's first agent client. Its job is to make a pushed
+change go live on tiny-tower.
+
+| Setting | Value |
+|---------|-------|
+| Base URL | `https://sourcemanager.<tailnet>.ts.net` (named Tailscale Service, HTTPS 443) |
+| Auth header | `X-DevServer-Token: <AGENT_TOKEN>` on every `/v1/*` call. This is `SOURCEMANAGER_AGENT_TOKEN`, never the full-access token |
+| Network requirement | Hermes's device needs a tailnet grant to `svc:sourcemanager:443` |
+
+The agent token allows only these routes:
+
+| Route | Use |
+|-------|-----|
+| `GET /v1/repos` | List repos, services and lifecycle state |
+| `GET /v1/repos/:repoId` | One repo |
+| `GET /v1/repos/:repoId/services/:serviceId` | One service's status |
+| `GET /v1/repos/:repoId/services/:serviceId/logs?n=5` | Recent runs for a service |
+| `POST /v1/repos/:repoId/update` | Pull a repo once, then refresh all its services. **Use this one** |
+| `POST /v1/repos/:repoId/services/:serviceId/update` | Same workflow for a single service. Will be removed with Docker hosting |
+
+Any other `/v1` route returns `403`. `GET /health` needs no token.
+
+Typical flow after a push:
+
+1. `GET /health` to confirm SourceManager is up. `buildTag` is the commit it is
+   running.
+2. `GET /v1/repos` to find the `repoId`.
+3. Make a dry run first: `POST /v1/repos/:repoId/update` with body
+   `{"dryRun": true}`. A dirty worktree shows up here as a failed `precheck`
+   step. Fetch, checkout and pull problems only show up in the real run.
+4. Run the real update with body `{}`. For a long install, send
+   `{"background": true}` instead. That returns `202` with a `runId`; poll each
+   service's `/logs?n=5` until an entry with that `runId` has a `reason` other
+   than `background run accepted — in progress`.
+5. Read the result. HTTP `200` means the workflow ran, not that it succeeded:
+   - `updated: true` means new commits were pulled. `false` with reason
+     `Already up to date` is also fine; any other reason explains the failure.
+   - The top-level `healthStatus` is `pass` only when every service is healthy.
+     Check `services[]` to see which one failed.
+
+Rules for Hermes:
+
+- Never force or discard changes. If the worktree is dirty, report it and stop.
+- A `403` means the action is not allowed. Report it; don't look for another way
+  to do it.
+- Don't send `restartMode: "always"`; the agent token gets `403`. The default,
+  `auto`, restarts a service only if its health check fails after the pull. That
+  also starts a service someone stopped on purpose, so send `"never"` if the
+  services should be left alone.
+- When updating SourceManager itself, use `restartMode: "never"`; its watch
+  mode restarts it.
 
 ---
 
@@ -34,33 +90,34 @@ GET /health
 (no auth header)
 ```
 
-**Expect:** HTTP 200, body `{"status":"ok","version":"1.0.0","uptimeMs":<number>}`
+**Expect:** HTTP 200, body `{"status":"ok","version":"1.0.0","buildTag":"<commit>","uptimeMs":<number>}`
 
 ---
 
 ### 1.2 — Auth enforcement
 
 ```
-GET /v1/projects
+GET /v1/repos
 (no auth header)
 ```
 
 **Expect:** HTTP 401
 
 ```
-GET /v1/projects
+GET /v1/repos
 X-DevServer-Token: <API_TOKEN>
 ```
 
-**Expect:** HTTP 200, body contains a `projects` array with at least one entry.
-Report the `id`, `port`, and `running` fields for each project.
+**Expect:** HTTP 200, body contains a `repos` array with at least one entry.
+Report each repo's `id`, and the `id`, `port` and `lifecycle.state` of its services. Use
+SourceManager's own repo and service ids as `<REPO_ID>` and `<SERVICE_ID>` below.
 
 ---
 
-### 1.3 — Project detail
+### 1.3 — Repo detail
 
 ```
-GET /v1/projects/SourceManager
+GET /v1/repos/<REPO_ID>
 X-DevServer-Token: <API_TOKEN>
 ```
 
@@ -72,7 +129,7 @@ Verify `repoPath` points to a real path on the dev machine.
 ### 1.4 — Dry run update (safe — no mutations)
 
 ```
-POST /v1/projects/SourceManager/update
+POST /v1/repos/<REPO_ID>/update
 X-DevServer-Token: <API_TOKEN>
 Content-Type: application/json
 
@@ -87,8 +144,7 @@ Content-Type: application/json
     tree has uncommitted changes that must be resolved before any real update can run.
 - All other steps have `status: "skipped"`
 - `updated` is `false`
-- `installRun.status` is `"skipped"`
-- `restartRun.status` is `"skipped"`
+- `installRun.status` and `restartRun.status` are `"skipped"` for every entry in `services`
 - A `runId` (UUID) is present
 
 ---
@@ -96,11 +152,11 @@ Content-Type: application/json
 ### 1.5 — Run log
 
 ```
-GET /v1/projects/SourceManager/status
+GET /v1/repos/<REPO_ID>/services/<SERVICE_ID>/logs
 X-DevServer-Token: <API_TOKEN>
 ```
 
-**Expect:** HTTP 200. Verify the dry run from step 1.4 appears in the `runs` array,
+**Expect:** HTTP 200. Verify the dry run from step 1.4 appears in the `logs` array,
 identified by matching `runId`. Report the `healthStatus` and `updated` values.
 
 ---
@@ -126,7 +182,7 @@ created and pushed from a client machine, so the dev server reflects the latest 
 Before testing a feature branch, confirm a clean pull of the default branch works end-to-end.
 
 ```
-POST /v1/projects/SourceManager/update
+POST /v1/repos/<REPO_ID>/update
 X-DevServer-Token: <API_TOKEN>
 Content-Type: application/json
 
@@ -152,7 +208,7 @@ This is the core scenario: the dev machine checks out and pulls a branch that wa
 and pushed from the client side.
 
 ```
-POST /v1/projects/SourceManager/update
+POST /v1/repos/<REPO_ID>/update
 X-DevServer-Token: <API_TOKEN>
 Content-Type: application/json
 
@@ -171,7 +227,7 @@ Replace `<BRANCH_NAME>` with the name of the branch that was pushed from the cli
 - `steps` contains `pull` with `status: "success"`
 - `updated` is `true` (new commits were pulled)
 - If `installMode` was `"auto"` and dependency files changed, `installRun.status` is `"success"`;
-  otherwise it is `"skipped"`
+  otherwise it is `"skipped"` (see each entry in `services`)
 - `healthStatus` is `"pass"`
 
 ---
@@ -186,17 +242,18 @@ GET /health
 (no auth header)
 ```
 
-**Expect:** HTTP 200. The server responding at all confirms it came back up.
+**Expect:** HTTP 200, with `buildTag` matching the commit that was pulled. If only files
+outside the watched source changed, there is no restart and `buildTag` stays the same.
 
 Optionally, check process state:
 
 ```
-GET /v1/projects/SourceManager/process
+GET /v1/repos/<REPO_ID>
 X-DevServer-Token: <API_TOKEN>
 ```
 
-Report the `running` field and the `startedAt` timestamp of the current process.
-If `startedAt` is newer than the timestamp recorded in Phase 1, the restart was observed.
+Report `lifecycle.state` for the service. `uptimeMs` on `/health` lower than in Phase 1 also
+shows the restart.
 
 ---
 
@@ -205,7 +262,7 @@ If `startedAt` is newer than the timestamp recorded in Phase 1, the restart was 
 After the feature branch test, restore the dev machine to the default branch:
 
 ```
-POST /v1/projects/SourceManager/update
+POST /v1/repos/<REPO_ID>/update
 X-DevServer-Token: <API_TOKEN>
 Content-Type: application/json
 
@@ -243,10 +300,11 @@ and the step `message` from the failing step in your report.
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `branch` | string | project's `defaultBranch` | Must match `/^[\w./-]+$/` — no spaces or shell characters |
+| `branch` | string | repo's `defaultBranch` | Must match `/^[\w./-]+$/` — no spaces or shell characters |
 | `installMode` | `auto` \| `always` \| `never` | `auto` | `auto` installs only when lockfile or `package.json` changed |
-| `restartMode` | `auto` \| `always` \| `never` | `auto` | Use `never` for SourceManager self-updates (watch mode restarts automatically) |
+| `restartMode` | `auto` \| `always` \| `never` | `auto` | Use `never` for SourceManager self-updates (watch mode restarts automatically). `always` needs the full token |
 | `dryRun` | boolean | `false` | Runs precheck only; skips all mutations |
+| `background` | boolean | `false` | Returns `202` after the precheck and finishes in the background; poll the service logs |
 
 ## Reference — step names and what they mean
 

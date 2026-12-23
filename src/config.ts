@@ -52,6 +52,7 @@ export function loadConfig(): AppConfig {
       server: {
         port: environment.port,
         token: environment.token,
+        agentToken: environment.agentToken,
         frontendPort: fileConfig.server?.frontendPort,
         allowedIps: fileConfig.server?.allowedIps ?? [],
       },
@@ -75,6 +76,7 @@ export function loadConfig(): AppConfig {
 export interface EnvironmentConfig {
   port: number
   token: string
+  agentToken?: string
   workspacePath: string
 }
 
@@ -98,6 +100,12 @@ export function loadEnvironmentConfig(
     throw new ConfigError("SOURCEMANAGER_TOKEN is required in the environment")
   }
 
+  // Blank counts as unset, so an empty value can never become a valid token.
+  const agentToken = env.SOURCEMANAGER_AGENT_TOKEN?.trim() || undefined
+  if (agentToken === token) {
+    throw new ConfigError("SOURCEMANAGER_AGENT_TOKEN must differ from SOURCEMANAGER_TOKEN")
+  }
+
   const workspacePath = env.SOURCEMANAGER_WORKSPACE_PATH?.trim()
   if (!workspacePath) {
     throw new ConfigError("SOURCEMANAGER_WORKSPACE_PATH is required in the environment")
@@ -106,7 +114,7 @@ export function loadEnvironmentConfig(
     throw new ConfigError("SOURCEMANAGER_WORKSPACE_PATH must be an absolute path")
   }
 
-  return { port, token, workspacePath: resolve(workspacePath) }
+  return { port, token, agentToken, workspacePath: resolve(workspacePath) }
 }
 
 function warnAboutLegacyServerFields(config: ProjectsFileConfig): void {
@@ -187,6 +195,9 @@ export function validateConfig(config: AppConfig): void {
     abort("server.frontendPort must be a number between 1 and 65535")
   }
   config.server.allowedIps ??= []
+  for (const cidr of config.server.allowedIps) {
+    if (!isValidCidr(cidr)) abort(`server.allowedIps contains invalid CIDR: "${cidr}"`)
+  }
 
   if (!Array.isArray(config.repos)) abort("repos must be an array in projects.json")
   if (config.repos.length === 0) abort("repos must not be empty — add at least one repo entry")

@@ -5,14 +5,10 @@ import { loadConfig } from "./config"
 import { getService } from "./config"
 import { requestLoggerMiddleware } from "./middleware/requestLogger"
 import { healthRoute } from "./routes/health"
-import { reposRoute } from "./routes/repos"
-import { updateRoute } from "./routes/update"
-import { configRoute } from "./routes/config"
-import { tailscaleRoute } from "./routes/tailscale"
+import { createV1Routes } from "./routes/v1"
 import { processManager } from "./services/processManager"
 import { rotateOldLogs } from "./services/runLogger"
 import { RepoNotFoundError, ServiceNotFoundError } from "./config"
-import { validateToken } from "./middleware/auth"
 import { checkHealth } from "./services/healthCheck"
 import {
   prepareTailscaleForStop,
@@ -114,20 +110,8 @@ const app = new Elysia()
   // Unauthenticated routes
   .use(healthRoute)
 
-  // Authenticated routes — guard applied via onBeforeHandle scoped to /v1
-  .group("/v1", (app) =>
-    app
-      .onBeforeHandle(({ headers, set }) => {
-        if (!validateToken(headers as Record<string, string | undefined>)) {
-          set.status = 401
-          return { error: "Unauthorized: missing or invalid X-DevServer-Token" }
-        }
-      })
-      .use(reposRoute)
-      .use(updateRoute)
-      .use(configRoute)
-      .use(tailscaleRoute)
-  )
+  // Authenticated routes — IP allowlist, token and scope guard live in routes/v1
+  .use(createV1Routes())
 
   // Error handling
   .onError(({ error, set }) => {
